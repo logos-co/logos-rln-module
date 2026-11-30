@@ -431,8 +431,8 @@ id's reference) has built-in bootstrap peers in
 `rust-lib/allocator-networks.json`, and a block's own `bootstrap_peers`
 replace them. They travel with every `discover` and `request`: the
 allocation client (`membership_allocation_client_module` ≥ 0.3.0) brings a
-libp2p node of its own up on them and stops it after 30 s without use. It
-does not use `libp2p_module` and does not read `LIBP2P_MODULE_CONFIG`, so a
+libp2p node of its own up on them; since 0.3.3 it stays up for the life of the
+process. It does not use `libp2p_module` and does not read `LIBP2P_MODULE_CONFIG`, so a
 host's own libp2p node and the order of start do not matter. A network with
 no listed peer answers "discovery unavailable", and the funded registration
 starts at once.
