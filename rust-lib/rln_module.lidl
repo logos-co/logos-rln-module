@@ -41,7 +41,7 @@
 ; Events are a third channel, pushed over the lp event stream rather than
 ; returned from a call — see the events section below.
 module rln_module {
-  version "0.19.0"
+  version "0.20.0"
   description "RLN Membership Management Module"
   category "blockchain"
   depends [rln_lez_module, membership_allocation_client_module]
