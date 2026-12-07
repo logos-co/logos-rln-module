@@ -3,9 +3,9 @@ use std::time::{Duration, Instant};
 
 use crate::delegated::DelegatedOptions;
 use crate::error::{ApiError, ErrorKind};
-use crate::lifecycle::{granted_by, take_discovery_miss, MembershipState};
+use crate::lifecycle::{granted_by, take_allocation_outcome, FallbackCode, MembershipState};
 use crate::provider::DiscoverReply;
-use crate::register::register_scoped;
+use crate::register::{register_scoped, WINDOW_ELAPSED};
 use crate::registry_id;
 use crate::scope::{backend_of, records_for_registry};
 use crate::worker;
@@ -105,8 +105,8 @@ fn fee_reserve(quote: Result<serde_json::Value, ApiError>) -> (u128, ReserveBasi
 enum Delegated {
     Granted,
     Locked(String),
-    Refused(String),
-    Missed(String),
+    Refused(FallbackCode, String),
+    Missed(FallbackCode, String),
     Superseded,
 }
 
@@ -129,7 +129,23 @@ fn delegate_one(
             Err(e) if e.kind == ErrorKind::Locked => {
                 return Delegated::Locked(format!("{who}: {}", e.message))
             }
-            Err(e) => return Delegated::Refused(format!("{who}: {}", e.message)),
+            Err(e)
+                if matches!(
+                    e.kind,
+                    ErrorKind::Transient | ErrorKind::NotReady | ErrorKind::ProviderFailure
+                ) =>
+            {
+                return Delegated::Missed(
+                    FallbackCode::Timeout,
+                    format!("{who}: {}", e.message),
+                )
+            }
+            Err(e) => {
+                return Delegated::Refused(
+                    FallbackCode::Refused,
+                    format!("{who}: {}", e.message),
+                )
+            }
         };
     let hash = match reply
         .get_mut("membership_hash")
@@ -175,23 +191,39 @@ fn delegate_one(
             }
             Some(r) if r.cache.state == MembershipState::Pending => {}
             Some(r) => {
-                let why = match r.cache.failed_reason.as_deref() {
-                    Some(why) => format!("{who}: {why}"),
-                    None => format!("{who}: record went {:?}", r.cache.state),
+                let note = take_allocation_outcome(&hash);
+                let window_elapsed = r.cache.failed_reason.as_deref() == Some(WINDOW_ELAPSED);
+                let why = match (&note, r.cache.failed_reason.as_deref()) {
+                    (Some(n), Some(WINDOW_ELAPSED)) if n.detail.is_some() => format!(
+                        "{who}: {} (confirmation window {}s elapsed)",
+                        n.detail.as_deref().unwrap_or(WINDOW_ELAPSED),
+                        crate::lifecycle::CONFIRMATION_WINDOW_SECS
+                    ),
+                    (_, Some(WINDOW_ELAPSED)) => format!(
+                        "{who}: confirmation window elapsed ({}s limit)",
+                        crate::provider::ALLOCATION_REQUEST_TIMEOUT.as_secs()
+                            + crate::lifecycle::CONFIRMATION_WINDOW_SECS
+                    ),
+                    (_, Some(why)) => format!("{who}: {why}"),
+                    (_, None) => format!("{who}: record went {:?}", r.cache.state),
                 };
-                return if take_discovery_miss(&hash) {
-                    Delegated::Missed(why)
-                } else {
-                    Delegated::Refused(why)
+                return match note {
+                    Some(n) if n.retryable => Delegated::Missed(n.code, why),
+                    Some(n) => Delegated::Refused(n.code, why),
+                    None if window_elapsed => Delegated::Missed(FallbackCode::Timeout, why),
+                    None => Delegated::Refused(FallbackCode::Refused, why),
                 };
             }
             None => {}
         }
         if started.elapsed() >= DELEGATE_HOLD {
-            return Delegated::Refused(format!(
-                "{who}: no answer within {}s",
-                DELEGATE_HOLD.as_secs()
-            ));
+            return Delegated::Missed(
+                FallbackCode::Timeout,
+                format!(
+                    "{who}: no answer within {}s (DELEGATE_HOLD limit)",
+                    DELEGATE_HOLD.as_secs()
+                ),
+            );
         }
         std::thread::sleep(TICK);
     }
@@ -255,7 +287,17 @@ pub(crate) fn run_alongside(registry: String, rate_limit: u64, ticket: u64) {
     )
 }
 
+struct FundingCandidate {
+    registry: registry_id::CanonicalRegistryId,
+    rate_limit: u64,
+    retry: Option<DelegatedOptions>,
+    entered: Instant,
+    asked_while_waiting: Option<Instant>,
+    _active: ActivePass,
+}
+
 fn run_as(registries: Vec<Provision>, mine: u64) {
+    let mut waiting: Vec<FundingCandidate> = Vec::new();
     for Provision {
         registry: raw,
         rate_limit,
@@ -272,14 +314,23 @@ fn run_as(registries: Vec<Provision>, mine: u64) {
                 continue;
             }
         };
-        let _active = ActivePass::enter_with(&registry.canonical, mine);
-        match provision_one(&registry, rate_limit, allocator.as_ref(), mine) {
-            Ok(()) => wait_confirmed(&registry, mine),
-            Err(e) => {
-                eprintln!("provision {}: {}", registry.canonical, e.message);
-                record(&registry.canonical, Step::Refused, e.message);
+        let active = ActivePass::enter_with(&registry.canonical, mine);
+        match try_free_phase(&registry, rate_limit, allocator.as_ref(), mine) {
+            FreeOutcome::Done => wait_confirmed(&registry, mine),
+            FreeOutcome::NeedsFunding { retry, entered } => {
+                waiting.push(FundingCandidate {
+                    registry,
+                    rate_limit,
+                    retry,
+                    entered,
+                    asked_while_waiting: None,
+                    _active: active,
+                });
             }
         }
+    }
+    if !waiting.is_empty() {
+        run_funding_phase(waiting, mine);
     }
 }
 
@@ -342,6 +393,65 @@ enum Live {
     None,
 }
 
+fn adopt_landed_failed(
+    registry: &registry_id::CanonicalRegistryId,
+    store: &crate::sealed_store::store::Store,
+) -> bool {
+    let Ok(backend) = backend_of(registry) else {
+        return false;
+    };
+    let mut failed: Vec<_> = records_for_registry(store, registry)
+        .into_iter()
+        .filter(|r| {
+            !r.quarantined
+                && r.cache.state == MembershipState::Failed
+                && r.cache.first_active_at.is_none()
+        })
+        .collect();
+    failed.sort_by_key(|a| std::cmp::Reverse(a.identity.submitted_at));
+    for r in failed {
+        let Ok(Some(pm)) = backend
+            .registry
+            .get_membership(registry, &r.identity.identity_commitment)
+        else {
+            continue;
+        };
+        if !pm.state.is_usable() {
+            continue;
+        }
+        let updated = store.update_cache(&r.hash, |m| {
+            if m.state != MembershipState::Failed {
+                return;
+            }
+            m.state = pm.state;
+            if let Some(leaf) = pm.leaf_index {
+                m.leaf_index = Some(leaf);
+            }
+            m.rate_limit = Some(pm.rate_limit);
+            m.failed_reason = None;
+            m.retryable = None;
+        });
+        if let Ok(prior) = updated {
+            if prior == MembershipState::Failed {
+                crate::lifecycle::emit_transition(&r.hash, &r, prior, pm.state);
+                eprintln!(
+                    "provision {}: adopted previously failed membership {} found {:?} on-chain at leaf {:?}",
+                    registry.canonical, r.hash, pm.state, pm.leaf_index
+                );
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn live_or_adopted(registry: &registry_id::CanonicalRegistryId) -> bool {
+    if live_membership_present(registry) {
+        return true;
+    }
+    crate::sealed_store::store::current().is_some_and(|s| adopt_landed_failed(registry, &s))
+}
+
 fn settle_live(registry: &registry_id::CanonicalRegistryId, mine: u64) -> Live {
     let started = Instant::now();
     let mut saw_pending = false;
@@ -360,6 +470,9 @@ fn settle_live(registry: &registry_id::CanonicalRegistryId, mine: u64) -> Live {
             .iter()
             .any(|r| r.cache.state == MembershipState::Pending)
         {
+            if adopt_landed_failed(registry, &store) {
+                return Live::Usable;
+            }
             if !saw_pending {
                 return Live::None;
             }
@@ -392,11 +505,18 @@ fn settle_live(registry: &registry_id::CanonicalRegistryId, mine: u64) -> Live {
 fn ask_again(
     registry: &registry_id::CanonicalRegistryId,
     rate_limit: u64,
-    retry: &mut Option<&DelegatedOptions>,
+    retry: &mut Option<DelegatedOptions>,
     mine: u64,
 ) -> bool {
-    let Some(a) = *retry else { return false };
-    let who = allocator_who(registry, a);
+    if live_or_adopted(registry) {
+        clear_fallback(&registry.canonical);
+        record(&registry.canonical, Step::Done, "membership already present");
+        return true;
+    }
+    let Some(a) = retry.as_ref().cloned() else {
+        return false;
+    };
+    let who = allocator_who(registry, &a);
     let next = discovery_retry_every().as_secs();
     let probe = crate::provider::allocator_discover_async(
         registry,
@@ -415,6 +535,11 @@ fn ask_again(
             eprintln!(
                 "provision {}: {who}: {e}; no further allocator asks this pass",
                 registry.canonical
+            );
+            set_fallback(
+                &registry.canonical,
+                FallbackCode::Unavailable,
+                format!("{who}: {e}"),
             );
             *retry = None;
             return false;
@@ -437,10 +562,10 @@ fn ask_again(
             "provision {}: {why}; probing again in {next}s",
             registry.canonical
         );
-        set_fallback(&registry.canonical, why);
+        set_fallback(&registry.canonical, FallbackCode::NotFound, why);
         return false;
     }
-    match delegate_one(registry, rate_limit, a, mine) {
+    match delegate_one(registry, rate_limit, &a, mine) {
         Delegated::Granted => {
             clear_fallback(&registry.canonical);
             true
@@ -458,19 +583,20 @@ fn ask_again(
             );
             true
         }
-        Delegated::Missed(why) => {
+        Delegated::Missed(code, why) => {
             eprintln!(
                 "provision {}: {why}; probing again in {next}s",
                 registry.canonical
             );
-            set_fallback(&registry.canonical, why);
+            set_fallback(&registry.canonical, code, why);
             false
         }
-        Delegated::Refused(why) => {
+        Delegated::Refused(code, why) => {
             eprintln!(
                 "provision {}: {why}; no further allocator asks this pass",
                 registry.canonical
             );
+            set_fallback(&registry.canonical, code, why);
             *retry = None;
             false
         }
@@ -505,12 +631,20 @@ fn first_look(registry: &registry_id::CanonicalRegistryId, a: &DelegatedOptions)
     }
 }
 
-fn provision_one(
+enum FreeOutcome {
+    Done,
+    NeedsFunding {
+        retry: Option<DelegatedOptions>,
+        entered: Instant,
+    },
+}
+
+fn try_free_phase(
     registry: &registry_id::CanonicalRegistryId,
     rate_limit: u64,
     allocator: Option<&DelegatedOptions>,
     mine: u64,
-) -> Result<(), ApiError> {
+) -> FreeOutcome {
     let entered = Instant::now();
     clear_fallback(&registry.canonical);
     match settle_live(registry, mine) {
@@ -520,19 +654,24 @@ fn provision_one(
                 Step::Done,
                 "membership already present",
             );
-            return Ok(());
+            return FreeOutcome::Done;
         }
         Live::StillPending => {
             record(&registry.canonical, Step::Done, "membership pending");
-            return Ok(());
+            return FreeOutcome::Done;
         }
-        Live::Superseded => return Ok(()),
+        Live::Superseded => return FreeOutcome::Done,
         Live::Failed(why) => {
             eprintln!(
                 "provision {}: earlier registration failed ({why}); provisioning anew",
                 registry.canonical
             );
-            set_fallback(&registry.canonical, why);
+            let code = if why == WINDOW_ELAPSED {
+                FallbackCode::Timeout
+            } else {
+                FallbackCode::Refused
+            };
+            set_fallback(&registry.canonical, code, why);
         }
         Live::None => {}
     }
@@ -549,11 +688,11 @@ fn provision_one(
                     r.hash
                 ),
             );
-            return Ok(());
+            return FreeOutcome::Done;
         }
     }
 
-    let mut retry: Option<&DelegatedOptions> = None;
+    let mut retry: Option<DelegatedOptions> = None;
     let listed = allocator.filter(|a| {
         if !a.probe_first {
             return true;
@@ -564,24 +703,24 @@ fn provision_one(
             Step::Delegating,
             format!("looking for {who}"),
         );
-        let why = match first_look(registry, a) {
+        let (code, why) = match first_look(registry, a) {
             FirstLook::Listed => return true,
             FirstLook::Miss(why) => {
-                retry = Some(a);
-                why
+                retry = Some((*a).clone());
+                (FallbackCode::NotFound, why)
             }
-            FirstLook::Gone(why) => why,
+            FirstLook::Gone(why) => (FallbackCode::Unavailable, why),
         };
         eprintln!(
             "provision {}: {who}: {why}; falling back to a funded registration",
             registry.canonical
         );
-        set_fallback(&registry.canonical, format!("{who}: {why}"));
+        set_fallback(&registry.canonical, code, format!("{who}: {why}"));
         false
     });
     if let Some(a) = listed {
         match delegate_one(registry, rate_limit, a, mine) {
-            Delegated::Granted | Delegated::Superseded => return Ok(()),
+            Delegated::Granted | Delegated::Superseded => return FreeOutcome::Done,
             Delegated::Locked(why) => {
                 record(
                     &registry.canonical,
@@ -592,62 +731,106 @@ fn provision_one(
                     "provision {}: {why} — unlock the keystore and restart (or ensure_membership) to provision",
                     registry.canonical
                 );
-                return Ok(());
+                return FreeOutcome::Done;
             }
-            Delegated::Refused(why) => {
+            Delegated::Refused(code, why) => {
                 eprintln!(
                     "provision {}: {why}; falling back to a funded registration",
                     registry.canonical
                 );
-                set_fallback(&registry.canonical, why);
+                set_fallback(&registry.canonical, code, why);
             }
-            Delegated::Missed(why) => {
+            Delegated::Missed(code, why) => {
                 eprintln!(
                     "provision {}: {why}; falling back to a funded registration",
                     registry.canonical
                 );
                 if a.discover {
-                    retry = Some(a);
+                    retry = Some(a.clone());
                 }
-                set_fallback(&registry.canonical, why);
+                set_fallback(&registry.canonical, code, why);
             }
         }
     }
 
-    let backend = backend_of(registry)?;
+    FreeOutcome::NeedsFunding { retry, entered }
+}
 
-    record(&registry.canonical, Step::WaitingForWallet, "");
+struct PreparedFunding {
+    candidate: FundingCandidate,
+    price: u128,
+    announced: Option<(u128, u128)>,
+}
+
+fn wallet_payer_info(status: &serde_json::Value) -> (String, Option<String>) {
+    let payer = status
+        .get("payer")
+        .and_then(|p| p.as_str())
+        .unwrap_or_default()
+        .to_owned();
+    let payer_public_key = status
+        .get("payer_public_key")
+        .and_then(|p| p.as_str())
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    (payer, payer_public_key)
+}
+
+fn run_funding_phase(candidates: Vec<FundingCandidate>, mine: u64) {
+    let mut with_backend: Vec<(FundingCandidate, crate::provider::Backend)> = Vec::new();
+    for c in candidates {
+        match backend_of(&c.registry) {
+            Ok(backend) => with_backend.push((c, backend)),
+            Err(e) => {
+                eprintln!("provision {}: {}", c.registry.canonical, e.message);
+                record(&c.registry.canonical, Step::Refused, e.message);
+            }
+        }
+    }
+    if with_backend.is_empty() {
+        return;
+    }
+
+    for (c, _) in &with_backend {
+        record(&c.registry.canonical, Step::WaitingForWallet, "");
+    }
+    let primary_backend = with_backend[0].1;
     let began = Instant::now();
     let mut noticed = false;
     loop {
         if superseded(mine) {
-            return Ok(());
+            return;
         }
-        if let Ok(status) = backend.payer.wallet_status() {
+        if let Ok(status) = primary_backend.payer.wallet_status() {
             match status.get("state").and_then(|x| x.as_str()) {
                 Some("ready") => break,
                 Some("failed") => {
                     let detail = status.get("detail").and_then(|x| x.as_str()).unwrap_or("");
-                    return Err(ApiError::new(
-                        ErrorKind::ProviderFailure,
-                        format!("the registry module's wallet failed to come up: {detail}"),
-                    ));
+                    let msg =
+                        format!("the registry module's wallet failed to come up: {detail}");
+                    for (c, _) in &with_backend {
+                        eprintln!("provision {}: {msg}", c.registry.canonical);
+                        record(&c.registry.canonical, Step::Refused, msg.clone());
+                    }
+                    return;
                 }
                 Some("pending") => {
                     let waited = began.elapsed();
                     if waited >= WALLET_WAIT_NOTICE && !noticed {
                         noticed = true;
                         let detail = status.get("detail").and_then(|x| x.as_str()).unwrap_or("");
-                        eprintln!(
-                            "provision {}: still waiting for the wallet after {}s: {detail}",
-                            registry.canonical,
-                            waited.as_secs()
-                        );
-                        record(
-                            &registry.canonical,
-                            Step::WaitingForWallet,
-                            format!("{}s: {detail}", waited.as_secs()),
-                        );
+                        for (c, _) in &with_backend {
+                            eprintln!(
+                                "provision {}: still waiting for the wallet after {}s: {detail}",
+                                c.registry.canonical,
+                                waited.as_secs()
+                            );
+                            record(
+                                &c.registry.canonical,
+                                Step::WaitingForWallet,
+                                format!("{}s: {detail}", waited.as_secs()),
+                            );
+                        }
                     }
                 }
                 _ => {}
@@ -657,134 +840,208 @@ fn provision_one(
         let due = waited + read_interval(waited);
         while began.elapsed() < due {
             if superseded(mine) {
-                return Ok(());
+                return;
             }
             std::thread::sleep(TICK);
         }
     }
 
-    if let Some(msg) = crate::provider::registry_problem(backend.registry, registry) {
-        return Err(ApiError::new(ErrorKind::UnknownRegistry, msg));
+    let mut prepared: Vec<PreparedFunding> = Vec::new();
+    for (c, backend) in with_backend {
+        if let Some(msg) = crate::provider::registry_problem(backend.registry, &c.registry) {
+            eprintln!("provision {}: {msg}", c.registry.canonical);
+            record(&c.registry.canonical, Step::Refused, msg);
+            continue;
+        }
+        let price = match registration_price(backend.registry, &c.registry, c.rate_limit) {
+            Ok(p) => p,
+            Err(e) => {
+                eprintln!("provision {}: {}", c.registry.canonical, e.message);
+                record(&c.registry.canonical, Step::Refused, e.message);
+                continue;
+            }
+        };
+        prepared.push(PreparedFunding {
+            candidate: c,
+            price,
+            announced: None,
+        });
+    }
+    if prepared.is_empty() {
+        return;
     }
 
-    let price = registration_price(backend.registry, registry, rate_limit)?;
-    let (mut reserve, mut basis) = fee_reserve(backend.payer.fee_state());
-    log_basis(&registry.canonical, reserve, basis);
-    let mut required = price.saturating_add(reserve);
-
-    let payer = backend
+    let (mut reserve, mut basis) = fee_reserve(primary_backend.payer.fee_state());
+    let (payer, payer_public_key) = primary_backend
         .payer
         .wallet_status()
         .ok()
-        .and_then(|s| s.get("payer").and_then(|p| p.as_str()).map(str::to_owned))
-        .unwrap_or_default();
-    record_funding(
-        &registry.canonical,
-        format!("{payer} needs {required} native ({price} price + {reserve} fee reserve)"),
-        Funding {
-            payer: payer.clone(),
-            required,
-            price,
-            fee_reserve: reserve,
-            balance: None,
-        },
-    );
+        .map(|s| wallet_payer_info(&s))
+        .unwrap_or_else(|| (String::new(), None));
+    for p in &prepared {
+        log_basis(&p.candidate.registry.canonical, reserve, basis);
+        let required = p.price.saturating_add(reserve);
+        record_funding(
+            &p.candidate.registry.canonical,
+            format!("{payer} needs {required} native ({} price + {reserve} fee reserve)", p.price),
+            Funding {
+                payer: payer.clone(),
+                payer_public_key: payer_public_key.clone(),
+                required,
+                price: p.price,
+                fee_reserve: reserve,
+                balance: None,
+            },
+        );
+    }
+
     let mut waited = Duration::ZERO;
     let mut due = Duration::ZERO;
-    let mut announced: Option<(u128, u128)> = None;
-    let mut asked_while_waiting: Option<Instant> = None;
-    loop {
+    while !prepared.is_empty() {
         if superseded(mine) {
-            return Ok(());
+            return;
         }
-        if retry.is_some()
-            && asked_while_waiting.unwrap_or(entered).elapsed() >= discovery_retry_every()
-        {
-            if ask_again(registry, rate_limit, &mut retry, mine) {
-                return Ok(());
+        let mut idx = 0;
+        while idx < prepared.len() {
+            if superseded(mine) {
+                return;
             }
-            asked_while_waiting = Some(Instant::now());
-            due = waited;
+            let retry_due = prepared[idx].candidate.retry.is_some()
+                && prepared[idx]
+                    .candidate
+                    .asked_while_waiting
+                    .unwrap_or(prepared[idx].candidate.entered)
+                    .elapsed()
+                    >= discovery_retry_every();
+            if retry_due {
+                let done = {
+                    let c = &mut prepared[idx].candidate;
+                    ask_again(&c.registry, c.rate_limit, &mut c.retry, mine)
+                };
+                if done {
+                    prepared.remove(idx);
+                    continue;
+                }
+                prepared[idx].candidate.asked_while_waiting = Some(Instant::now());
+                due = waited;
+            }
+            idx += 1;
         }
+        if prepared.is_empty() {
+            return;
+        }
+
         if waited >= due {
-            if live_membership_present(registry) {
-                record(
-                    &registry.canonical,
-                    Step::Done,
-                    "membership already present",
-                );
-                return Ok(());
+            let mut i = 0;
+            while i < prepared.len() {
+                if live_or_adopted(&prepared[i].candidate.registry) {
+                    clear_fallback(&prepared[i].candidate.registry.canonical);
+                    record(
+                        &prepared[i].candidate.registry.canonical,
+                        Step::Done,
+                        "membership already present",
+                    );
+                    prepared.remove(i);
+                } else {
+                    i += 1;
+                }
+            }
+            if prepared.is_empty() {
+                return;
             }
             if waited > Duration::ZERO {
-                let (r, b) = fee_reserve(backend.payer.fee_state());
+                let (r, b) = fee_reserve(primary_backend.payer.fee_state());
                 if std::mem::discriminant(&b) != std::mem::discriminant(&basis) {
-                    log_basis(&registry.canonical, r, b);
+                    for p in &prepared {
+                        log_basis(&p.candidate.registry.canonical, r, b);
+                    }
                 }
                 (reserve, basis) = (r, b);
-                required = price.saturating_add(reserve);
             }
-            match backend.payer.payer_balance() {
-                Ok(balance) if balance >= required => break,
+            let mut funded_next = false;
+            match primary_backend.payer.payer_balance() {
                 Ok(balance) => {
-                    if announced != Some((balance, required)) {
-                        eprintln!(
-                            "provision {}: waiting for {payer} to hold {required} native \
-                             ({price} price + {reserve} fee reserve); it holds {balance}",
-                            registry.canonical
-                        );
-                        announced = Some((balance, required));
+                    let first_required = prepared[0].price.saturating_add(reserve);
+                    if balance >= first_required {
+                        let mut front = prepared.remove(0);
+                        submit_funded_candidate(&mut front, mine);
+                        funded_next = true;
+                    } else {
+                        for p in &mut prepared {
+                            let required = p.price.saturating_add(reserve);
+                            if p.announced != Some((balance, required)) {
+                                eprintln!(
+                                    "provision {}: waiting for {payer} to hold {required} native \
+                                     ({} price + {reserve} fee reserve); it holds {balance}",
+                                    p.candidate.registry.canonical, p.price
+                                );
+                                p.announced = Some((balance, required));
+                            }
+                            record_funding(
+                                &p.candidate.registry.canonical,
+                                format!(
+                                    "{payer} needs {required} native \
+                                     ({} price + {reserve} fee reserve); it holds {balance}",
+                                    p.price
+                                ),
+                                Funding {
+                                    payer: payer.clone(),
+                                    payer_public_key: payer_public_key.clone(),
+                                    required,
+                                    price: p.price,
+                                    fee_reserve: reserve,
+                                    balance: Some(balance),
+                                },
+                            );
+                        }
                     }
-                    record_funding(
-                        &registry.canonical,
-                        format!(
-                            "{payer} needs {required} native \
-                             ({price} price + {reserve} fee reserve); it holds {balance}"
-                        ),
-                        Funding {
-                            payer: payer.clone(),
-                            required,
-                            price,
-                            fee_reserve: reserve,
-                            balance: Some(balance),
-                        },
-                    );
                 }
                 Err(e) => eprintln!(
                     "provision {}: balance read failed: {}",
-                    registry.canonical, e.message
+                    prepared[0].candidate.registry.canonical, e.message
                 ),
             }
-            due = waited + read_interval(waited);
+            due = if funded_next {
+                waited
+            } else {
+                waited + read_interval(waited)
+            };
+            if funded_next {
+                continue;
+            }
         }
         std::thread::sleep(TICK);
         waited = waited.saturating_add(TICK);
     }
+}
 
+fn submit_funded_candidate(p: &mut PreparedFunding, mine: u64) {
+    let registry = &p.candidate.registry;
+    let rate_limit = p.candidate.rate_limit;
     if superseded(mine) {
-        return Ok(());
+        return;
     }
-    if retry.is_some() && asked_while_waiting.is_none() {
-        while entered.elapsed() < discovery_retry_every() {
+    if p.candidate.retry.is_some() && p.candidate.asked_while_waiting.is_none() {
+        while p.candidate.entered.elapsed() < discovery_retry_every() {
             if superseded(mine) {
-                return Ok(());
+                return;
             }
-            std::thread::sleep(TICK.min(discovery_retry_every().saturating_sub(entered.elapsed())));
+            std::thread::sleep(
+                TICK.min(discovery_retry_every().saturating_sub(p.candidate.entered.elapsed())),
+            );
         }
-        if ask_again(registry, rate_limit, &mut retry, mine) {
-            return Ok(());
+        if ask_again(registry, rate_limit, &mut p.candidate.retry, mine) {
+            return;
         }
     }
     wait_confirmed_any(mine);
     if superseded(mine) {
-        return Ok(());
+        return;
     }
-    if live_membership_present(registry) {
-        record(
-            &registry.canonical,
-            Step::Done,
-            "membership already present",
-        );
-        return Ok(());
+    if live_or_adopted(registry) {
+        clear_fallback(&registry.canonical);
+        record(&registry.canonical, Step::Done, "membership already present");
+        return;
     }
     record(&registry.canonical, Step::Registering, "");
     let store = crate::sealed_store::store::current_or_uninit();
@@ -795,7 +1052,7 @@ fn provision_one(
                 "provision {}: registered a registry-wide membership at rate {rate_limit}",
                 registry.canonical
             );
-            Ok(())
+            wait_confirmed(registry, mine);
         }
         Err(e) if e.kind == ErrorKind::Locked => {
             record(
@@ -807,9 +1064,11 @@ fn provision_one(
                 "provision {}: keystore is locked — unlock it and restart to provision",
                 registry.canonical
             );
-            Ok(())
         }
-        Err(e) => Err(e),
+        Err(e) => {
+            eprintln!("provision {}: {}", registry.canonical, e.message);
+            record(&registry.canonical, Step::Refused, e.message);
+        }
     }
 }
 
@@ -851,6 +1110,7 @@ use std::sync::Mutex;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Funding {
     pub(crate) payer: String,
+    pub(crate) payer_public_key: Option<String>,
     pub(crate) required: u128,
     pub(crate) price: u128,
     pub(crate) fee_reserve: u128,
@@ -862,16 +1122,18 @@ pub(crate) struct Progress {
     pub(crate) step: Step,
     pub(crate) detail: String,
     pub(crate) funding: Option<Funding>,
+    pub(crate) fallback_code: Option<FallbackCode>,
     pub(crate) fallback_reason: Option<String>,
 }
 
 static PROGRESS: Mutex<Option<HashMap<String, Progress>>> = Mutex::new(None);
 
-fn set_fallback(registry: &str, why: impl Into<String>) {
+fn set_fallback(registry: &str, code: FallbackCode, why: impl Into<String>) {
     if let Some(p) = crate::util::lock(&PROGRESS)
         .as_mut()
         .and_then(|m| m.get_mut(registry))
     {
+        p.fallback_code = Some(code);
         p.fallback_reason = Some(why.into());
     }
 }
@@ -881,6 +1143,7 @@ fn clear_fallback(registry: &str) {
         .as_mut()
         .and_then(|m| m.get_mut(registry))
     {
+        p.fallback_code = None;
         p.fallback_reason = None;
     }
 }
@@ -901,6 +1164,7 @@ fn record_progress(registry: &str, step: Step, detail: String, funding: Option<F
                     step,
                     detail,
                     funding,
+                    fallback_code: None,
                     fallback_reason: None,
                 },
             );
@@ -1142,9 +1406,14 @@ mod tests {
         assert!(progress(r).unwrap().fallback_reason.is_none());
         set_fallback(
             r,
+            FallbackCode::CredentialUsed,
             "allocator p at /m: allocation_failed: credential already used",
         );
         record(r, Step::WaitingForWallet, "");
+        assert_eq!(
+            progress(r).unwrap().fallback_code,
+            Some(FallbackCode::CredentialUsed)
+        );
         assert_eq!(
             progress(r).unwrap().fallback_reason.as_deref(),
             Some("allocator p at /m: allocation_failed: credential already used")
@@ -1154,6 +1423,7 @@ mod tests {
             "x needs 1",
             Funding {
                 payer: "x".into(),
+                payer_public_key: None,
                 required: 1,
                 price: 1,
                 fee_reserve: 0,
@@ -1166,6 +1436,10 @@ mod tests {
         );
         clear_fallback(r);
         assert!(
+            progress(r).unwrap().fallback_code.is_none(),
+            "a new pass clears the code"
+        );
+        assert!(
             progress(r).unwrap().fallback_reason.is_none(),
             "a new pass starts clean"
         );
@@ -1176,6 +1450,7 @@ mod tests {
         let r = "logos:test:funding-snapshot";
         let first = Funding {
             payer: "ab".repeat(32),
+            payer_public_key: Some(format!("02{}", "cd".repeat(32))),
             required: 1_000_000 + 182_000_000,
             price: 1_000_000,
             fee_reserve: 182_000_000,
@@ -1453,7 +1728,7 @@ mod tests {
         assert_eq!(step.step, ensure::Step::Done, "{}", step.detail);
         assert!(step.detail.contains("(discovered)"), "{}", step.detail);
         assert!(step.fallback_reason.is_none());
-        assert_eq!(pass.counts(), (2, 1, 0, 2));
+        assert_eq!(pass.counts(), (2, 1, 0, 1));
         assert!(
             began.elapsed() >= std::time::Duration::from_secs(2),
             "the probe waits out the interval"
@@ -1486,8 +1761,8 @@ mod tests {
         assert!(step.fallback_reason.is_none());
         assert_eq!(
             pass.counts(),
-            (2, 2, 0, 2),
-            "no request, and no record, for the empty probe"
+            (2, 2, 0, 1),
+            "no request, and no new record, on retry (reuses commitment)"
         );
         let seen = crate::lock(&seen).clone();
         assert!(
@@ -1765,6 +2040,218 @@ mod tests {
         ensure::wait_confirmed(&parsed, ensure::ticket_in_force());
         assert!(t0.elapsed() < std::time::Duration::from_secs(2));
         drop(imp);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_previously_failed_record_active_on_chain_is_adopted_without_asking_allocator() {
+        use crate::provider::fake::{self, FakePayer, FakeRegistry, FakeTree};
+        let _serial = crate::lock(&TEST_GLOBAL_LOCK);
+        crate::worker::reset_for_test();
+        let dir =
+            std::env::temp_dir().join(format!("rln-adopt-failed-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (imp, store) = imp_with_store(dir.clone());
+        assert!(imp
+            .unlock_keystore("pw".into())
+            .contains(r#""unlocked":true"#));
+        let registry = registry_id::parse("fakens:local:adopt").unwrap().canonical;
+        seed_membership(
+            &store,
+            "h-old",
+            &registry,
+            &"44".repeat(32),
+            "",
+            &"e4".repeat(32),
+            MembershipState::Failed,
+            0,
+            100,
+        );
+        store
+            .update_cache("h-old", |m| {
+                m.failed_reason = Some(
+                    "allocation_failed: p: protocolRequest: read failed: timeout".to_owned(),
+                );
+            })
+            .unwrap();
+        crate::test_support::install_backend(fake::backend(
+            FakeTree::default(),
+            FakeRegistry {
+                membership: Some(Some((MembershipState::Active, Some(11), 600))),
+                bounds: None,
+            },
+            FakePayer::default(),
+        ));
+        let asks = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let asks_in = std::sync::Arc::clone(&asks);
+        crate::test_support::install_allocator(Box::new(move |_, _| {
+            asks_in.fetch_add(1, Ordering::SeqCst);
+            Err(ApiError::internal("must not dial allocator"))
+        }));
+
+        let alloc = DelegatedOptions::from_allocator_block(Some(&serde_json::json!({})), "x")
+            .unwrap();
+        ensure::run_with(
+            vec![ensure::Provision {
+                registry: registry.clone(),
+                rate_limit: 600,
+                allocator: alloc,
+            }],
+            ensure::supersede(),
+        );
+        let rec = store.membership("h-old").unwrap();
+        assert_eq!(rec.cache.state, MembershipState::Active);
+        assert_eq!(rec.cache.leaf_index, Some(11));
+        assert_eq!(rec.cache.rate_limit, Some(600));
+        assert!(rec.cache.failed_reason.is_none());
+        assert_eq!(ensure::progress(&registry).unwrap().step, Step::Done);
+        assert_eq!(asks.load(Ordering::SeqCst), 0);
+
+        *crate::lock(&crate::test_support::INSTALLED_ALLOCATOR) = None;
+        crate::sealed_store::store::publish(None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_delegated_retry_reuses_the_failed_commitment_and_timeout_is_retryable() {
+        let _serial = crate::lock(&TEST_GLOBAL_LOCK);
+        DISCOVERY_RETRY_SECS.store(1, Ordering::SeqCst);
+        let seen_commitments = std::sync::Arc::new(Mutex::new(Vec::<String>::new()));
+        let seen = std::sync::Arc::clone(&seen_commitments);
+        let seen_code = std::sync::Arc::new(Mutex::new(None));
+        let saw_code = std::sync::Arc::clone(&seen_code);
+
+        let pass = DiscoveryPass::new(
+            "reuse-timeout",
+            0,
+            Box::new(move |method, n, args, registry| match (method, n) {
+                ("request", 0) => {
+                    crate::lock(&seen)
+                        .push(args["identityCommitment"].as_str().unwrap().to_owned());
+                    // Simulate client read timeout followed by confirmation window elapsing.
+                    let store = crate::sealed_store::store::current().unwrap();
+                    let pending = store.pending_records();
+                    let hash = pending[0].hash.clone();
+                    std::thread::spawn(move || {
+                        std::thread::sleep(std::time::Duration::from_millis(50));
+                        let _ = store.update_cache(&hash, |m| {
+                            m.state = MembershipState::Failed;
+                            m.failed_reason = Some(WINDOW_ELAPSED.to_owned());
+                            m.retryable = Some(true);
+                        });
+                    });
+                    Ok(serde_json::json!({
+                        "kind": "unconfirmed",
+                        "reason": "timeout",
+                        "unconfirmed": true,
+                        "error": "p: protocolRequest: read failed: timeout (355000ms limit)",
+                    })
+                    .to_string())
+                }
+                ("request", _) => {
+                    crate::lock(&seen)
+                        .push(args["identityCommitment"].as_str().unwrap().to_owned());
+                    *crate::lock(&saw_code) = ensure::progress(registry).and_then(|p| p.fallback_code);
+                    granted(args)
+                }
+                _ => listed(1),
+            }),
+        );
+        pass.run(&serde_json::json!({}));
+        let step = ensure::progress(&pass.registry).expect("a step is recorded");
+        assert_eq!(step.step, Step::Done, "{}", step.detail);
+        assert_eq!(
+            *crate::lock(&seen_code),
+            Some(FallbackCode::Timeout),
+            "timeout must record fallback_code=timeout and keep retrying"
+        );
+        let commitments = crate::lock(&seen_commitments).clone();
+        assert_eq!(commitments.len(), 2);
+        assert_eq!(
+            commitments[0], commitments[1],
+            "delegated retry must reuse the original identity_commitment"
+        );
+        assert_eq!(pass.counts(), (2, 1, 0, 1));
+    }
+
+    #[test]
+    fn relay_falling_back_to_funding_does_not_starve_mix_free_allocation() {
+        use crate::provider::fake::{self, FakePayer, FakeRegistry, FakeTree};
+        let _serial = crate::lock(&TEST_GLOBAL_LOCK);
+        crate::worker::reset_for_test();
+        let dir =
+            std::env::temp_dir().join(format!("rln-two-reg-starve-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (imp, _store) = imp_with_store(dir.clone());
+        assert!(imp
+            .unlock_keystore("pw".into())
+            .contains(r#""unlocked":true"#));
+        let relay = registry_id::parse("fakens:local:relay").unwrap().canonical;
+        let mix = registry_id::parse("fakens:local:mix").unwrap().canonical;
+        let relay_acct = registry_id::parse(&relay).unwrap().account;
+
+        crate::test_support::install_backend(fake::backend(
+            FakeTree::default(),
+            FakeRegistry {
+                membership: None,
+                bounds: Some(
+                    serde_json::json!({ "price_per_unit": "1", "min_rate_limit": 1, "max_rate_limit": 1000 }),
+                ),
+            },
+            FakePayer { balance: Some(0) },
+        ));
+        let ticket = ensure::supersede();
+        crate::test_support::install_allocator(Box::new(move |method, args| {
+            if method == "discover" {
+                return listed(1);
+            }
+            if args["config"].as_str() == Some(relay_acct.as_str()) {
+                Ok(serde_json::json!({
+                    "kind": "refused",
+                    "reason": "credential_used",
+                    "error": "p: credential already used",
+                    "allocatorPeerId": "p",
+                    "discovered": true,
+                })
+                .to_string())
+            } else {
+                // Mix succeeds in Phase 1, then supersede the funding loop so the test exits.
+                let reply = granted(args);
+                std::thread::spawn(|| {
+                    std::thread::sleep(std::time::Duration::from_millis(100));
+                    ensure::supersede();
+                });
+                reply
+            }
+        }));
+
+        let alloc = DelegatedOptions::from_allocator_block(Some(&serde_json::json!({})), "x")
+            .unwrap();
+        ensure::run_with(
+            vec![
+                ensure::Provision {
+                    registry: relay.clone(),
+                    rate_limit: 600,
+                    allocator: alloc.clone(),
+                },
+                ensure::Provision {
+                    registry: mix.clone(),
+                    rate_limit: 100,
+                    allocator: alloc,
+                },
+            ],
+            ticket,
+        );
+
+        let mix_step = ensure::progress(&mix).expect("mix was provisioned");
+        assert_eq!(mix_step.step, Step::Done, "mix should succeed in Phase 1");
+        let relay_step = ensure::progress(&relay).expect("relay has progress");
+        assert_eq!(relay_step.step, Step::AwaitingFunding);
+        assert_eq!(relay_step.fallback_code, Some(FallbackCode::CredentialUsed));
+        assert!(relay_step.funding.is_some());
+
+        *crate::lock(&crate::test_support::INSTALLED_ALLOCATOR) = None;
+        crate::sealed_store::store::publish(None);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

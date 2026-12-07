@@ -230,20 +230,49 @@ impl<'a> CacheFileRef<'a> {
     }
 }
 
-static GRANTED_BY: Mutex<Option<std::collections::HashMap<String, String>>> = Mutex::new(None);
-
-static DISCOVERY_MISSES: Mutex<Option<std::collections::HashSet<String>>> = Mutex::new(None);
-
-pub(crate) fn note_discovery_miss(hash: &str) {
-    crate::util::lock(&DISCOVERY_MISSES)
-        .get_or_insert_with(std::collections::HashSet::new)
-        .insert(hash.to_owned());
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum FallbackCode {
+    NotFound,
+    Unavailable,
+    Timeout,
+    CredentialUsed,
+    Refused,
 }
 
-pub(crate) fn take_discovery_miss(hash: &str) -> bool {
-    crate::util::lock(&DISCOVERY_MISSES)
+impl FallbackCode {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::NotFound => "not_found",
+            Self::Unavailable => "unavailable",
+            Self::Timeout => "timeout",
+            Self::CredentialUsed => "credential_used",
+            Self::Refused => "refused",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct AllocationNote {
+    pub(crate) code: FallbackCode,
+    pub(crate) retryable: bool,
+    pub(crate) detail: Option<String>,
+}
+
+static GRANTED_BY: Mutex<Option<std::collections::HashMap<String, String>>> = Mutex::new(None);
+
+static ALLOCATION_NOTES: Mutex<Option<std::collections::HashMap<String, AllocationNote>>> =
+    Mutex::new(None);
+
+pub(crate) fn note_allocation_outcome(hash: &str, note: AllocationNote) {
+    crate::util::lock(&ALLOCATION_NOTES)
+        .get_or_insert_with(std::collections::HashMap::new)
+        .insert(hash.to_owned(), note);
+}
+
+pub(crate) fn take_allocation_outcome(hash: &str) -> Option<AllocationNote> {
+    crate::util::lock(&ALLOCATION_NOTES)
         .as_mut()
-        .is_some_and(|s| s.remove(hash))
+        .and_then(|m| m.remove(hash))
 }
 
 pub(crate) fn note_granted_by(hash: &str, reply: &serde_json::Value) {

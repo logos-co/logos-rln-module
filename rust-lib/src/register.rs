@@ -3,7 +3,10 @@ use std::sync::{Arc, Mutex, Weak};
 use crate::config::{epoch_params_for, DEFAULT_RATE_LIMIT};
 use crate::delegated::{delegated_request_args, DelegatedOptions};
 use crate::error::{ApiError, ErrorKind};
-use crate::lifecycle::{self, note_granted_by, CacheState, MembershipState, StoredCredential};
+use crate::lifecycle::{
+    self, note_granted_by, AllocationNote, CacheState, FallbackCode, MembershipRecord,
+    MembershipState, StoredCredential,
+};
 use crate::poller;
 use crate::proof;
 use crate::proof_api::proof_error;
@@ -92,8 +95,10 @@ pub(crate) const ALLOCATION_FAILED: &str = "allocation_failed";
 
 #[derive(Debug, PartialEq, Eq)]
 enum AllocationFailure {
-    Unconfirmed(String),
+    Unconfirmed { error: String, timeout: bool },
     DiscoveryMiss(String),
+    Unavailable { error: String, retryable: bool },
+    CredentialUsed(String),
     Failed(String),
 }
 
@@ -111,9 +116,31 @@ impl AllocationFailure {
             None => kind.to_owned(),
         };
         let discovery = reply.get("discovery").and_then(serde_json::Value::as_str);
-        Some(match (kind, discovery) {
-            ("unconfirmed", _) => Self::Unconfirmed(error),
-            ("no_provider", Some("not_joined" | "none_advertising")) => Self::DiscoveryMiss(error),
+        let reason = reply.get("reason").and_then(serde_json::Value::as_str);
+        let lower = error.to_lowercase();
+        let is_timeout =
+            reason == Some("timeout") || lower.contains("timeout") || lower.contains("timed out");
+        Some(match (kind, discovery, reason) {
+            ("unconfirmed", _, _) => Self::Unconfirmed {
+                error,
+                timeout: is_timeout,
+            },
+            ("no_provider", Some("not_joined" | "none_advertising"), _) => {
+                Self::DiscoveryMiss(error)
+            }
+            ("no_provider", Some("unavailable"), _) => Self::Unavailable {
+                error,
+                retryable: false,
+            },
+            ("no_provider", None, _) => Self::Unavailable {
+                error,
+                retryable: true,
+            },
+            ("refused", _, Some("credential_used")) => Self::CredentialUsed(error),
+            ("failed", _, _) if is_timeout => Self::Unconfirmed {
+                error,
+                timeout: true,
+            },
             _ => Self::Failed(error),
         })
     }
@@ -201,22 +228,78 @@ pub(crate) fn delegated_submit_callback(
                             })
                     });
                     match failure {
-                        Some(AllocationFailure::Unconfirmed(msg)) => {
+                        Some(AllocationFailure::Unconfirmed { error, timeout }) => {
                             note_granted_by(&hash, &v);
+                            if m.state == MembershipState::Pending {
+                                lifecycle::note_allocation_outcome(
+                                    &hash,
+                                    AllocationNote {
+                                        code: FallbackCode::Timeout,
+                                        retryable: true,
+                                        detail: Some(error.clone()),
+                                    },
+                                );
+                            }
+                            let label = if timeout { "timed out" } else { "unconfirmed" };
                             eprintln!(
-                                "membership delegated: {msg}; {hash} stays pending until the \
-                                 registry shows it or its confirmation window ends"
+                                "membership delegated ({label}): {error}; {hash} stays pending until \
+                                 the registry shows it or its confirmation window ends"
                             );
                             return;
                         }
                         Some(AllocationFailure::DiscoveryMiss(msg)) => {
                             if m.state == MembershipState::Pending {
-                                lifecycle::note_discovery_miss(&hash);
+                                lifecycle::note_allocation_outcome(
+                                    &hash,
+                                    AllocationNote {
+                                        code: FallbackCode::NotFound,
+                                        retryable: true,
+                                        detail: None,
+                                    },
+                                );
+                            }
+                            fail_pending(m, &msg);
+                            return;
+                        }
+                        Some(AllocationFailure::Unavailable { error, retryable }) => {
+                            if m.state == MembershipState::Pending {
+                                lifecycle::note_allocation_outcome(
+                                    &hash,
+                                    AllocationNote {
+                                        code: FallbackCode::Unavailable,
+                                        retryable,
+                                        detail: None,
+                                    },
+                                );
+                            }
+                            fail_pending(m, &error);
+                            return;
+                        }
+                        Some(AllocationFailure::CredentialUsed(msg)) => {
+                            if m.state == MembershipState::Pending {
+                                lifecycle::note_allocation_outcome(
+                                    &hash,
+                                    AllocationNote {
+                                        code: FallbackCode::CredentialUsed,
+                                        retryable: false,
+                                        detail: None,
+                                    },
+                                );
                             }
                             fail_pending(m, &msg);
                             return;
                         }
                         Some(AllocationFailure::Failed(msg)) => {
+                            if m.state == MembershipState::Pending {
+                                lifecycle::note_allocation_outcome(
+                                    &hash,
+                                    AllocationNote {
+                                        code: FallbackCode::Refused,
+                                        retryable: false,
+                                        detail: None,
+                                    },
+                                );
+                            }
                             fail_pending(m, &msg);
                             return;
                         }
@@ -320,6 +403,26 @@ pub(crate) fn register_impl(
     )
 }
 
+fn reusable_delegated_record(
+    records: &[Arc<MembershipRecord>],
+    rln_id_hex: &str,
+) -> Option<Arc<MembershipRecord>> {
+    records
+        .iter()
+        .filter(|r| {
+            !r.quarantined
+                && r.identity.rln_identifier == rln_id_hex
+                && r.cache.state == MembershipState::Failed
+                && r.cache.first_active_at.is_none()
+                && r.cache.failed_reason.as_deref().is_some_and(|why| {
+                    (why == WINDOW_ELAPSED || why.starts_with(ALLOCATION_FAILED))
+                        && !why.contains("invalid_commitment")
+                })
+        })
+        .max_by_key(|r| r.identity.submitted_at)
+        .map(Arc::clone)
+}
+
 pub(crate) fn register_scoped(
     store: Result<Arc<Store>, ApiError>,
     registry: &registry_id::CanonicalRegistryId,
@@ -367,36 +470,59 @@ pub(crate) fn register_scoped(
         Err(e) => eprintln!("register: bounds pre-check skipped: {}", e.message),
     }
 
-    let (commitment_hex, secret_hash_hex) = proof::generate_identity().map_err(proof_error)?;
-    let credential = StoredCredential {
-        identity_commitment: commitment_hex.clone(),
-        identity_secret_hash: secret_hash_hex,
-        registry_id: registry.canonical.clone(),
-    };
-    let commitment = registry_id::hex_to_bytes32(&commitment_hex)
-        .ok_or_else(|| ApiError::internal("generated commitment is not 32 bytes"))?;
-    let hash = registry_id::membership_hash(&registry.canonical, &commitment);
+    let (hash, commitment_hex) = match delegated
+        .and_then(|_| reusable_delegated_record(&records, rln_id_hex))
+    {
+        Some(existing) => {
+            if !store.is_unlocked() {
+                return Err(ApiError::new(
+                    ErrorKind::Locked,
+                    "unlock_keystore before registering",
+                ));
+            }
+            let deadline = delegated_confirm_deadline(now_unix());
+            store.update_cache(&existing.hash, |m| {
+                m.state = MembershipState::Pending;
+                m.rate_limit = Some(rate_limit);
+                m.failed_reason = None;
+                m.retryable = None;
+                m.confirm_deadline = Some(deadline);
+            })?;
+            (
+                existing.hash.clone(),
+                existing.identity.identity_commitment.clone(),
+            )
+        }
+        None => {
+            let (commitment_hex, secret_hash_hex) =
+                proof::generate_identity().map_err(proof_error)?;
+            let credential = StoredCredential {
+                identity_commitment: commitment_hex.clone(),
+                identity_secret_hash: secret_hash_hex,
+                registry_id: registry.canonical.clone(),
+            };
+            let commitment = registry_id::hex_to_bytes32(&commitment_hex)
+                .ok_or_else(|| ApiError::internal("generated commitment is not 32 bytes"))?;
+            let hash = registry_id::membership_hash(&registry.canonical, &commitment);
 
-    let identity = sealed_store::format::IdentityBlock {
-        registry_id: registry.canonical.clone(),
-        rln_identifier: rln_id_hex.to_string(),
-        identity_commitment: commitment_hex,
-        submitted_at: now_unix(),
+            let identity = sealed_store::format::IdentityBlock {
+                registry_id: registry.canonical.clone(),
+                rln_identifier: rln_id_hex.to_string(),
+                identity_commitment: commitment_hex.clone(),
+                submitted_at: now_unix(),
+            };
+            store.insert(&hash, identity, &credential, rate_limit)?;
+            if delegated.is_some() {
+                let deadline = delegated_confirm_deadline(now_unix());
+                store.update_cache(&hash, |m| m.confirm_deadline = Some(deadline))?;
+            }
+            (hash, commitment_hex)
+        }
     };
-    store.insert(&hash, identity, &credential, rate_limit)?;
-    if delegated.is_some() {
-        let deadline = delegated_confirm_deadline(now_unix());
-        store.update_cache(&hash, |m| m.confirm_deadline = Some(deadline))?;
-    }
 
     let submit = match delegated {
         Some(d) => provider::allocation_request_async(
-            &delegated_request_args(
-                d,
-                &credential.identity_commitment,
-                rate_limit,
-                &registry.account,
-            ),
+            &delegated_request_args(d, &commitment_hex, rate_limit, &registry.account),
             delegated_submit_callback(
                 Arc::downgrade(&store),
                 hash.clone(),
@@ -405,7 +531,7 @@ pub(crate) fn register_scoped(
         ),
         None => backend.registry.register_async(
             registry,
-            &credential.identity_commitment,
+            &commitment_hex,
             rate_limit,
             funded_submit_callback(Arc::downgrade(&store), hash.clone()),
         ),
@@ -482,10 +608,17 @@ mod tests {
             rec.cache.failed_reason.as_deref(),
             Some("allocation_failed: p: credential already used: x")
         );
-        assert!(!lifecycle::take_discovery_miss("hr"));
+        assert_eq!(
+            lifecycle::take_allocation_outcome("hr"),
+            Some(AllocationNote {
+                code: FallbackCode::CredentialUsed,
+                retryable: false,
+                detail: None,
+            })
+        );
 
         seed("hm", "4b", "fd");
-        delegated_submit_callback(Arc::downgrade(&store), "hm".into(), account)(Ok(
+        delegated_submit_callback(Arc::downgrade(&store), "hm".into(), account.clone())(Ok(
             r#"{"kind":"no_provider","discovery":"none_advertising","error":"no allocator granted and none is configured"}"#
                 .to_string(),
         ));
@@ -495,10 +628,35 @@ mod tests {
             rec.cache.failed_reason.as_deref(),
             Some("allocation_failed: no allocator granted and none is configured")
         );
-        assert!(lifecycle::take_discovery_miss("hm"));
+        assert_eq!(
+            lifecycle::take_allocation_outcome("hm"),
+            Some(AllocationNote {
+                code: FallbackCode::NotFound,
+                retryable: true,
+                detail: None,
+            })
+        );
         assert!(
-            !lifecycle::take_discovery_miss("hm"),
+            lifecycle::take_allocation_outcome("hm").is_none(),
             "the note is taken once"
+        );
+
+        seed("ht", "4c", "fe");
+        delegated_submit_callback(Arc::downgrade(&store), "ht".into(), account)(Ok(
+            r#"{"kind":"unconfirmed","reason":"timeout","unconfirmed":true,"error":"p: protocolRequest: read failed: timeout (355000ms limit)"}"#
+                .to_string(),
+        ));
+        let rec = store.membership("ht").unwrap();
+        assert_eq!(rec.cache.state, MembershipState::Pending);
+        assert_eq!(
+            lifecycle::take_allocation_outcome("ht"),
+            Some(AllocationNote {
+                code: FallbackCode::Timeout,
+                retryable: true,
+                detail: Some(
+                    "p: protocolRequest: read failed: timeout (355000ms limit)".to_owned()
+                ),
+            })
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -684,10 +842,19 @@ mod tests {
         };
         assert_eq!(miss("none_advertising"), Some(DiscoveryMiss("e".into())));
         assert_eq!(miss("not_joined"), Some(DiscoveryMiss("e".into())));
-        assert_eq!(miss("unavailable"), Some(Failed("e".into())));
+        assert_eq!(
+            miss("unavailable"),
+            Some(Unavailable {
+                error: "e".into(),
+                retryable: false,
+            })
+        );
         assert_eq!(
             of(serde_json::json!({ "kind": "no_provider", "error": "A: dial failed" })),
-            Some(Failed("A: dial failed".into())),
+            Some(Unavailable {
+                error: "A: dial failed".into(),
+                retryable: true,
+            }),
             "found, and none reachable"
         );
         assert_eq!(
@@ -698,12 +865,44 @@ mod tests {
             Some(Failed("no allocator advertises R/peer-any".into()))
         );
         assert_eq!(
+            of(serde_json::json!({
+                "kind": "refused", "reason": "credential_used",
+                "error": "credential already used: x", "allocatorPeerId": "p",
+            })),
+            Some(CredentialUsed("credential already used: x".into()))
+        );
+        assert_eq!(
             of(serde_json::json!({ "kind": "not_submitted", "error": "discovery not joined" })),
             Some(Failed("discovery not joined".into()))
         );
         assert_eq!(
             of(serde_json::json!({ "kind": "unconfirmed", "unconfirmed": true, "error": "u" })),
-            Some(Unconfirmed("u".into()))
+            Some(Unconfirmed {
+                error: "u".into(),
+                timeout: false,
+            })
+        );
+        assert_eq!(
+            of(serde_json::json!({
+                "kind": "unconfirmed", "reason": "timeout", "unconfirmed": true,
+                "error": "A: protocolRequest: read failed: timeout",
+            })),
+            Some(Unconfirmed {
+                error: "A: protocolRequest: read failed: timeout".into(),
+                timeout: true,
+            })
+        );
+        assert_eq!(
+            of(serde_json::json!({
+                "kind": "failed",
+                "error": "A: protocolRequest: read failed: Failed to read LP from stream: timeout",
+            })),
+            Some(Unconfirmed {
+                error: "A: protocolRequest: read failed: Failed to read LP from stream: timeout"
+                    .into(),
+                timeout: true,
+            }),
+            "compat: older client 0.3.3 read timeout stays pending"
         );
         assert_eq!(
             of(serde_json::json!({ "kind": "auth_failed" })),

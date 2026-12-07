@@ -1,7 +1,7 @@
 {
   "name": "rln_module",
   "display_name": "RLN Module",
-  "version": "0.20.0",
+  "version": "0.20.1",
   "description": "Registry-agnostic RLN membership management (RLN-MEMBERSHIP-MANAGEMENT)",
   "author": "Logos Blockchain Team",
   "type": "core",

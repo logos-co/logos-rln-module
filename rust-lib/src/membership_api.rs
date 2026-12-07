@@ -18,9 +18,12 @@ use crate::worker;
 pub(crate) fn provisioning_view(registry: &str) -> Option<views::ProvisioningView> {
     ensure::progress(registry).map(|p| {
         let view = views::ProvisioningView::new(p.step.as_str(), p.detail)
+            .with_fallback_code(p.fallback_code.map(|c| c.as_str()))
             .with_fallback_reason(p.fallback_reason);
         match p.funding {
-            Some(f) => view.with_funding(f.payer, f.required, f.price, f.fee_reserve, f.balance),
+            Some(f) => view
+                .with_funding(f.payer, f.required, f.price, f.fee_reserve, f.balance)
+                .with_payer_public_key(f.payer_public_key),
             None => view,
         }
     })

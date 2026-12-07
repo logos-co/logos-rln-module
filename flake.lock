@@ -40765,11 +40765,11 @@
         "logos-module-builder": "logos-module-builder_8"
       },
       "locked": {
-        "lastModified": 1796072229,
-        "narHash": "sha256-PPQEXR2n71Twi0SnI6ivLoM2mzHPpjYqHWzJLAbc52s=",
+        "lastModified": 1796674555,
+        "narHash": "sha256-rFuzWXLbHNSvquZ/NjBfdNyzEDh7Byaf4LiCh8Uhqi8=",
         "owner": "logos-co",
         "repo": "logos-membership-allocation-client-module",
-        "rev": "e9cef12455b577088a485142e41e65a564047f15",
+        "rev": "d6225c9e5ad7d5f3967b0af78ac79d69d3d3c50c",
         "type": "github"
       },
       "original": {
