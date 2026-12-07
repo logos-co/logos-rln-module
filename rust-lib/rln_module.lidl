@@ -41,7 +41,7 @@
 ; Events are a third channel, pushed over the lp event stream rather than
 ; returned from a call — see the events section below.
 module rln_module {
-  version "0.20.0"
+  version "0.20.1"
   description "RLN Membership Management Module"
   category "blockchain"
   depends [rln_lez_module, membership_allocation_client_module]
@@ -223,15 +223,20 @@ module rln_module {
   ; The provisioning object, on get_membership_state and here: {"step":
   ; "delegating"|"waiting_for_wallet"|"awaiting_funding"|"registering"|
   ; "done"|"refused", "detail":<human sentence, omitted when empty>,
+  ; "fallback_code"?: "not_found"|"unavailable"|"timeout"|"credential_used"|
+  ; "refused" (since 0.20.1, machine-readable reason alongside
+  ; fallback_reason),
   ; "fallback_reason"?:<why the registry's allocator did not deliver, on
   ; every step of the funded fallback that follows it>} and, on
   ; awaiting_funding only, the numbers behind the sentence as decimal
-  ; strings: "payer" (hex64 account to fund), "required" (price + fee
-  ; reserve), "price", "fee_reserve", and "balance" once the first balance
-  ; read happened. A UI renders "send <required> to <payer>" — or hands the
-  ; pair to a wallet app — from the fields, never from the sentence. The
-  ; registry's allocator (start()'s "allocator", or since 0.17.0 the default
-  ; for a registry no start() named) is asked first here too.
+  ; strings: "payer" (hex64 account to fund), "payer_public_key"? (since
+  ; 0.20.1, hex66 initial key from wallet_status when present), "required"
+  ; (price + fee reserve), "price", "fee_reserve", and "balance" once the
+  ; first balance read happened. A UI renders "send <required> to <payer>"
+  ; — or hands the pair to a wallet app — from the fields, never from the
+  ; sentence. The registry's allocator (start()'s "allocator", or since
+  ; 0.17.0 the default for a registry no start() named) is asked first here
+  ; too.
   method ensure_membership(registry_id: tstr, options_json: tstr) -> tstr
 
   ; Spec get_membership_state(scope). Resolves the record answering the
