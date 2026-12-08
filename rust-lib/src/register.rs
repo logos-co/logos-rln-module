@@ -102,6 +102,19 @@ enum AllocationFailure {
     Failed(String),
 }
 
+fn is_transient_not_submitted(error: &str) -> bool {
+    let lower = error.to_lowercase();
+    [
+        "send_failed: sequencer:",
+        "send_failed: chain time unavailable",
+        "send_failed: no reply from the wallet",
+        "register_member: empty reply",
+        "object_unavailable",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
+}
+
 impl AllocationFailure {
     fn of(reply: &mut serde_json::Value) -> Option<Self> {
         reply.get("kind")?;
@@ -136,6 +149,10 @@ impl AllocationFailure {
                 error,
                 retryable: true,
             },
+            ("not_submitted", _, _) if is_transient_not_submitted(&error) => Self::Unavailable {
+                error,
+                retryable: true,
+            },
             ("refused", _, Some("credential_used")) => Self::CredentialUsed(error),
             ("failed", _, _) if is_timeout => Self::Unconfirmed {
                 error,
@@ -161,6 +178,16 @@ pub(crate) fn register_refusal(reply: &str) -> Option<String> {
         .map(str::to_owned)
 }
 
+fn is_ambiguous_send_refusal(reply: &str, why: &str) -> bool {
+    let explicit = serde_json::from_str::<serde_json::Value>(reply)
+        .ok()
+        .and_then(|v| v.get("unconfirmed").and_then(serde_json::Value::as_bool))
+        == Some(true);
+    explicit
+        || why.starts_with("send_failed: sequencer:")
+        || why == "send_failed: no tx_hash in the send reply"
+}
+
 pub(crate) fn funded_submit_callback(
     store: Weak<Store>,
     hash: String,
@@ -169,6 +196,12 @@ pub(crate) fn funded_submit_callback(
         let update = match store.upgrade() {
             Some(store) => store.update_cache(&hash, |m| match result {
                 Ok(reply) => match register_refusal(&reply) {
+                    Some(why) if is_ambiguous_send_refusal(&reply, &why) => {
+                        eprintln!(
+                            "membership register callback (unconfirmed): {why}; {hash} stays \
+                             pending until the registry shows it or its confirmation window ends"
+                        );
+                    }
                     Some(why) => m.record_async_submit_error(&why, false),
                     None if m.state != MembershipState::Pending => {}
                     None => {
@@ -1365,5 +1398,95 @@ mod tests {
             flat(serde_json::json!([{ "key": "rate_limit", "value": "7" }])),
             None
         );
+    }
+
+    #[test]
+    fn funded_submit_callback_keeps_ambiguous_sequencer_errors_pending() {
+        let _serial = crate::lock(&TEST_GLOBAL_LOCK);
+        let dir =
+            std::env::temp_dir().join(format!("rln-funded-ambiguous-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (_imp, store) = imp_with_store(dir.clone());
+        store.unlock("pw").unwrap();
+        let registry = format!("logos:local:{}", "6e".repeat(32));
+
+        seed_membership(
+            &store,
+            "ha",
+            &registry,
+            &"48".repeat(32),
+            "",
+            &"f1".repeat(32),
+            MembershipState::Pending,
+            0,
+            100,
+        );
+        funded_submit_callback(Arc::downgrade(&store), "ha".into())(Ok(
+            r#"{"error":"send_failed: sequencer: the transaction was not accepted"}"#.to_string(),
+        ));
+        let rec = store.membership("ha").unwrap();
+        assert_eq!(rec.cache.state, MembershipState::Pending);
+        assert!(rec.cache.failed_reason.is_none());
+
+        seed_membership(
+            &store,
+            "hb",
+            &registry,
+            &"49".repeat(32),
+            "",
+            &"f2".repeat(32),
+            MembershipState::Pending,
+            0,
+            100,
+        );
+        funded_submit_callback(Arc::downgrade(&store), "hb".into())(Ok(
+            r#"{"error":"send_failed: would_revert: the transaction reverts when simulated"}"#
+                .to_string(),
+        ));
+        let rec = store.membership("hb").unwrap();
+        assert_eq!(rec.cache.state, MembershipState::Failed);
+        assert_eq!(rec.cache.retryable, Some(false));
+        assert!(rec
+            .cache
+            .failed_reason
+            .as_deref()
+            .is_some_and(|r| r.contains("would_revert")));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn transient_not_submitted_is_retryable_while_permanent_not_submitted_is_refused() {
+        let mut transient = serde_json::json!({
+            "kind": "not_submitted",
+            "error": "p: register_member refused: send_failed: sequencer: the transaction was not accepted",
+            "allocatorPeerId": "p",
+            "discovered": true,
+        });
+        assert_eq!(
+            AllocationFailure::of(&mut transient),
+            Some(AllocationFailure::Unavailable {
+                error: "p: register_member refused: send_failed: sequencer: the transaction was not accepted".to_owned(),
+                retryable: true,
+            })
+        );
+
+        for permanent_err in [
+            "p: register_member refused: registry_full: tree is full",
+            "p: register_member refused: insufficient_balance: payer holds 0",
+            "p: register_member refused: send_failed: would_revert: simulated revert",
+        ] {
+            let mut v = serde_json::json!({
+                "kind": "not_submitted",
+                "error": permanent_err,
+                "allocatorPeerId": "p",
+                "discovered": true,
+            });
+            assert_eq!(
+                AllocationFailure::of(&mut v),
+                Some(AllocationFailure::Failed(permanent_err.to_owned())),
+                "{permanent_err}"
+            );
+        }
     }
 }
