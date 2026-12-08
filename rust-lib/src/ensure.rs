@@ -5,7 +5,7 @@ use crate::delegated::DelegatedOptions;
 use crate::error::{ApiError, ErrorKind};
 use crate::lifecycle::{granted_by, take_allocation_outcome, FallbackCode, MembershipState};
 use crate::provider::DiscoverReply;
-use crate::register::{register_scoped, WINDOW_ELAPSED};
+use crate::register::{is_retryable_submit_error, register_scoped, WINDOW_ELAPSED};
 use crate::registry_id;
 use crate::scope::{backend_of, records_for_registry};
 use crate::worker;
@@ -758,8 +758,37 @@ fn try_free_phase(
 
 struct PreparedFunding {
     candidate: FundingCandidate,
-    price: u128,
+    backend: crate::provider::Backend,
+    price: Option<u128>,
     announced: Option<(u128, u128)>,
+}
+
+enum PriceProbe {
+    Ready(u128),
+    Transient(String),
+    Refused(String),
+}
+
+fn probe_registration_price(
+    backend: crate::provider::Backend,
+    candidate: &FundingCandidate,
+) -> PriceProbe {
+    if let Some(msg) = crate::provider::registry_problem(backend.registry, &candidate.registry) {
+        return PriceProbe::Refused(msg);
+    }
+    let bounds = match backend.registry.get_registry_bounds(&candidate.registry) {
+        Ok(bounds) => bounds,
+        Err(e) if is_retryable_submit_error(&e) => return PriceProbe::Transient(e.message),
+        Err(e) => return PriceProbe::Refused(e.message),
+    };
+    let Some(price_per_unit) = bounds
+        .get("price_per_unit")
+        .and_then(|p| p.as_str())
+        .and_then(|p| p.parse::<u128>().ok())
+    else {
+        return PriceProbe::Refused("registry bounds carry no price_per_unit".to_owned());
+    };
+    PriceProbe::Ready(price_per_unit.saturating_mul(u128::from(candidate.rate_limit)))
 }
 
 fn wallet_payer_info(status: &serde_json::Value) -> (String, Option<String>) {
@@ -797,13 +826,13 @@ fn run_funding_phase(candidates: Vec<FundingCandidate>, mine: u64) {
     let primary_backend = with_backend[0].1;
     let began = Instant::now();
     let mut noticed = false;
-    loop {
+    let ready_status = loop {
         if superseded(mine) {
             return;
         }
         if let Ok(status) = primary_backend.payer.wallet_status() {
             match status.get("state").and_then(|x| x.as_str()) {
-                Some("ready") => break,
+                Some("ready") => break status,
                 Some("failed") => {
                     let detail = status.get("detail").and_then(|x| x.as_str()).unwrap_or("");
                     let msg =
@@ -844,51 +873,65 @@ fn run_funding_phase(candidates: Vec<FundingCandidate>, mine: u64) {
             }
             std::thread::sleep(TICK);
         }
-    }
+    };
 
     let mut prepared: Vec<PreparedFunding> = Vec::new();
     for (c, backend) in with_backend {
-        if let Some(msg) = crate::provider::registry_problem(backend.registry, &c.registry) {
-            eprintln!("provision {}: {msg}", c.registry.canonical);
-            record(&c.registry.canonical, Step::Refused, msg);
-            continue;
+        if superseded(mine) {
+            return;
         }
-        let price = match registration_price(backend.registry, &c.registry, c.rate_limit) {
-            Ok(p) => p,
-            Err(e) => {
-                eprintln!("provision {}: {}", c.registry.canonical, e.message);
-                record(&c.registry.canonical, Step::Refused, e.message);
-                continue;
+        match probe_registration_price(backend, &c) {
+            PriceProbe::Ready(price) => {
+                prepared.push(PreparedFunding {
+                    candidate: c,
+                    backend,
+                    price: Some(price),
+                    announced: None,
+                });
             }
-        };
-        prepared.push(PreparedFunding {
-            candidate: c,
-            price,
-            announced: None,
-        });
+            PriceProbe::Transient(msg) => {
+                eprintln!(
+                    "provision {}: registry bounds read failed (will retry): {msg}",
+                    c.registry.canonical
+                );
+                record(
+                    &c.registry.canonical,
+                    Step::AwaitingFunding,
+                    format!("waiting for registry bounds: {msg}"),
+                );
+                prepared.push(PreparedFunding {
+                    candidate: c,
+                    backend,
+                    price: None,
+                    announced: None,
+                });
+            }
+            PriceProbe::Refused(msg) => {
+                eprintln!("provision {}: {msg}", c.registry.canonical);
+                record(&c.registry.canonical, Step::Refused, msg);
+            }
+        }
     }
     if prepared.is_empty() {
         return;
     }
 
     let (mut reserve, mut basis) = fee_reserve(primary_backend.payer.fee_state());
-    let (payer, payer_public_key) = primary_backend
-        .payer
-        .wallet_status()
-        .ok()
-        .map(|s| wallet_payer_info(&s))
-        .unwrap_or_else(|| (String::new(), None));
+    let (payer, payer_public_key) = wallet_payer_info(&ready_status);
     for p in &prepared {
+        let Some(price) = p.price else {
+            continue;
+        };
         log_basis(&p.candidate.registry.canonical, reserve, basis);
-        let required = p.price.saturating_add(reserve);
+        let required = price.saturating_add(reserve);
         record_funding(
             &p.candidate.registry.canonical,
-            format!("{payer} needs {required} native ({} price + {reserve} fee reserve)", p.price),
+            format!("{payer} needs {required} native ({price} price + {reserve} fee reserve)"),
             Funding {
                 payer: payer.clone(),
                 payer_public_key: payer_public_key.clone(),
                 required,
-                price: p.price,
+                price,
                 fee_reserve: reserve,
                 balance: None,
             },
@@ -953,53 +996,100 @@ fn run_funding_phase(candidates: Vec<FundingCandidate>, mine: u64) {
                 let (r, b) = fee_reserve(primary_backend.payer.fee_state());
                 if std::mem::discriminant(&b) != std::mem::discriminant(&basis) {
                     for p in &prepared {
-                        log_basis(&p.candidate.registry.canonical, r, b);
-                    }
-                }
-                (reserve, basis) = (r, b);
-            }
-            let mut funded_next = false;
-            match primary_backend.payer.payer_balance() {
-                Ok(balance) => {
-                    let first_required = prepared[0].price.saturating_add(reserve);
-                    if balance >= first_required {
-                        let mut front = prepared.remove(0);
-                        submit_funded_candidate(&mut front, mine);
-                        funded_next = true;
-                    } else {
-                        for p in &mut prepared {
-                            let required = p.price.saturating_add(reserve);
-                            if p.announced != Some((balance, required)) {
-                                eprintln!(
-                                    "provision {}: waiting for {payer} to hold {required} native \
-                                     ({} price + {reserve} fee reserve); it holds {balance}",
-                                    p.candidate.registry.canonical, p.price
-                                );
-                                p.announced = Some((balance, required));
-                            }
-                            record_funding(
-                                &p.candidate.registry.canonical,
-                                format!(
-                                    "{payer} needs {required} native \
-                                     ({} price + {reserve} fee reserve); it holds {balance}",
-                                    p.price
-                                ),
-                                Funding {
-                                    payer: payer.clone(),
-                                    payer_public_key: payer_public_key.clone(),
-                                    required,
-                                    price: p.price,
-                                    fee_reserve: reserve,
-                                    balance: Some(balance),
-                                },
-                            );
+                        if p.price.is_some() {
+                            log_basis(&p.candidate.registry.canonical, r, b);
                         }
                     }
                 }
-                Err(e) => eprintln!(
-                    "provision {}: balance read failed: {}",
-                    prepared[0].candidate.registry.canonical, e.message
-                ),
+                (reserve, basis) = (r, b);
+
+                let mut i = 0;
+                while i < prepared.len() {
+                    if superseded(mine) {
+                        return;
+                    }
+                    if prepared[i].price.is_some() {
+                        i += 1;
+                        continue;
+                    }
+                    match probe_registration_price(prepared[i].backend, &prepared[i].candidate) {
+                        PriceProbe::Ready(price) => {
+                            prepared[i].price = Some(price);
+                            log_basis(&prepared[i].candidate.registry.canonical, reserve, basis);
+                            i += 1;
+                        }
+                        PriceProbe::Transient(msg) => {
+                            eprintln!(
+                                "provision {}: registry bounds read failed (will retry): {msg}",
+                                prepared[i].candidate.registry.canonical
+                            );
+                            record(
+                                &prepared[i].candidate.registry.canonical,
+                                Step::AwaitingFunding,
+                                format!("waiting for registry bounds: {msg}"),
+                            );
+                            i += 1;
+                        }
+                        PriceProbe::Refused(msg) => {
+                            let canonical = prepared[i].candidate.registry.canonical.clone();
+                            eprintln!("provision {canonical}: {msg}");
+                            record(&canonical, Step::Refused, msg);
+                            prepared.remove(i);
+                        }
+                    }
+                }
+                if prepared.is_empty() {
+                    return;
+                }
+            }
+            let mut funded_next = false;
+            if prepared.iter().any(|p| p.price.is_some()) {
+                match primary_backend.payer.payer_balance() {
+                    Ok(balance) => {
+                        if let Some(ready_idx) = prepared.iter().position(|p| {
+                            p.price
+                                .is_some_and(|price| balance >= price.saturating_add(reserve))
+                        }) {
+                            let mut ready = prepared.remove(ready_idx);
+                            submit_funded_candidate(&mut ready, mine);
+                            funded_next = true;
+                        } else {
+                            for p in &mut prepared {
+                                let Some(price) = p.price else {
+                                    continue;
+                                };
+                                let required = price.saturating_add(reserve);
+                                if p.announced != Some((balance, required)) {
+                                    eprintln!(
+                                        "provision {}: waiting for {payer} to hold {required} native \
+                                         ({price} price + {reserve} fee reserve); it holds {balance}",
+                                        p.candidate.registry.canonical
+                                    );
+                                    p.announced = Some((balance, required));
+                                }
+                                record_funding(
+                                    &p.candidate.registry.canonical,
+                                    format!(
+                                        "{payer} needs {required} native \
+                                         ({price} price + {reserve} fee reserve); it holds {balance}"
+                                    ),
+                                    Funding {
+                                        payer: payer.clone(),
+                                        payer_public_key: payer_public_key.clone(),
+                                        required,
+                                        price,
+                                        fee_reserve: reserve,
+                                        balance: Some(balance),
+                                    },
+                                );
+                            }
+                        }
+                    }
+                    Err(e) => eprintln!(
+                        "provision {}: balance read failed: {}",
+                        prepared[0].candidate.registry.canonical, e.message
+                    ),
+                }
             }
             due = if funded_next {
                 waited
@@ -1083,25 +1173,6 @@ fn log_basis(registry: &str, reserve: u128, basis: ReserveBasis) {
              {reserve}"
         ),
     }
-}
-
-fn registration_price(
-    registry_source: &dyn crate::provider::Registry,
-    registry: &registry_id::CanonicalRegistryId,
-    rate_limit: u64,
-) -> Result<u128, ApiError> {
-    let bounds = registry_source.get_registry_bounds(registry)?;
-    let price_per_unit = bounds
-        .get("price_per_unit")
-        .and_then(|p| p.as_str())
-        .and_then(|p| p.parse::<u128>().ok())
-        .ok_or_else(|| {
-            ApiError::new(
-                ErrorKind::ProviderFailure,
-                "registry bounds carry no price_per_unit",
-            )
-        })?;
-    Ok(price_per_unit.saturating_mul(u128::from(rate_limit)))
 }
 
 use std::collections::HashMap;
@@ -2253,5 +2324,292 @@ mod tests {
         *crate::lock(&crate::test_support::INSTALLED_ALLOCATOR) = None;
         crate::sealed_store::store::publish(None);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_transient_bounds_error_in_funding_phase_retries_until_bounds_recover() {
+        use std::sync::atomic::AtomicUsize;
+        use std::sync::Arc;
+
+        use crate::provider::{Backend, Payer, ProviderMembership, RegisterCallback, Registry};
+
+        struct FlakyBoundsRegistry {
+            canonical: String,
+            calls: Arc<AtomicUsize>,
+            saw_waiting: Arc<Mutex<Option<(Step, String, bool)>>>,
+        }
+
+        impl Registry for FlakyBoundsRegistry {
+            fn get_membership(
+                &self,
+                _: &registry_id::CanonicalRegistryId,
+                _: &str,
+            ) -> Result<Option<ProviderMembership>, ApiError> {
+                Ok(None)
+            }
+
+            fn register_async(
+                &self,
+                _: &registry_id::CanonicalRegistryId,
+                _: &str,
+                _: u64,
+                _: RegisterCallback,
+            ) -> Result<(), ApiError> {
+                Err(ApiError::new(ErrorKind::ProviderFailure, "unused"))
+            }
+
+            fn get_registry_bounds(
+                &self,
+                _: &registry_id::CanonicalRegistryId,
+            ) -> Result<serde_json::Value, ApiError> {
+                let n = self.calls.fetch_add(1, Ordering::SeqCst);
+                if n == 0 {
+                    return Err(ApiError::new(
+                        ErrorKind::ProviderFailure,
+                        "rln_lez_module.get_registry_bounds failed (empty reply)",
+                    ));
+                }
+                if let Some(p) = ensure::progress(&self.canonical) {
+                    *crate::lock(&self.saw_waiting) =
+                        Some((p.step, p.detail, p.funding.is_some()));
+                }
+                Ok(serde_json::json!({
+                    "price_per_unit": "1",
+                    "min_rate_limit": 1,
+                    "max_rate_limit": 1000,
+                }))
+            }
+
+            fn check_registry(
+                &self,
+                _: &registry_id::CanonicalRegistryId,
+            ) -> Result<serde_json::Value, ApiError> {
+                Err(ApiError::new(ErrorKind::ProviderFailure, "sequencer busy"))
+            }
+        }
+
+        struct StopAfterBalancePayer;
+
+        impl Payer for StopAfterBalancePayer {
+            fn wallet_status(&self) -> Result<serde_json::Value, ApiError> {
+                Ok(serde_json::json!({
+                    "detail": "",
+                    "payer": "fake",
+                    "payer_public_key": "00aa",
+                    "ready": true,
+                    "state": "ready",
+                }))
+            }
+
+            fn payer_balance(&self) -> Result<u128, ApiError> {
+                std::thread::spawn(|| {
+                    std::thread::sleep(std::time::Duration::from_millis(100));
+                    ensure::supersede();
+                });
+                Ok(0)
+            }
+
+            fn fee_state(&self) -> Result<serde_json::Value, ApiError> {
+                Err(ApiError::new(ErrorKind::ProviderFailure, "no quote"))
+            }
+        }
+
+        let _serial = crate::lock(&TEST_GLOBAL_LOCK);
+        crate::worker::reset_for_test();
+        let dir =
+            std::env::temp_dir().join(format!("rln-transient-bounds-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (imp, _store) = imp_with_store(dir.clone());
+        assert!(imp
+            .unlock_keystore("pw".into())
+            .contains(r#""unlocked":true"#));
+        let registry = registry_id::parse("fakens:local:flaky-bounds")
+            .unwrap()
+            .canonical;
+        let calls = Arc::new(AtomicUsize::new(0));
+        let saw_waiting = Arc::new(Mutex::new(None));
+        let reg_impl = Box::leak(Box::new(FlakyBoundsRegistry {
+            canonical: registry.clone(),
+            calls: Arc::clone(&calls),
+            saw_waiting: Arc::clone(&saw_waiting),
+        }));
+        let tree_impl = Box::leak(Box::new(crate::provider::fake::FakeTree::default()));
+        let payer_impl = Box::leak(Box::new(StopAfterBalancePayer));
+        crate::test_support::install_backend(Backend {
+            tree: tree_impl,
+            registry: reg_impl,
+            payer: payer_impl,
+        });
+
+        let ticket = ensure::supersede();
+        ensure::run_with(
+            vec![ensure::Provision {
+                registry: registry.clone(),
+                rate_limit: 100,
+                allocator: None,
+            }],
+            ticket,
+        );
+
+        assert_eq!(calls.load(Ordering::SeqCst), 2, "must retry after transient bounds failure");
+        let mid = crate::lock(&saw_waiting)
+            .clone()
+            .expect("progress recorded before retry");
+        assert_eq!(mid.0, Step::AwaitingFunding);
+        assert!(mid.1.contains("waiting for registry bounds"), "{}", mid.1);
+        assert!(!mid.2, "funding snapshot not populated until price is known");
+
+        let final_step = ensure::progress(&registry).expect("final progress recorded");
+        assert_eq!(final_step.step, Step::AwaitingFunding);
+        let funding = final_step.funding.expect("funding populated once bounds recover");
+        assert_eq!(funding.price, 100);
+        assert_eq!(funding.payer, "fake");
+        assert_eq!(funding.payer_public_key.as_deref(), Some("00aa"));
+        assert_eq!(funding.balance, Some(0));
+
+        crate::sealed_store::store::publish(None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_permanent_bounds_error_in_funding_phase_still_refuses() {
+        use std::sync::atomic::AtomicUsize;
+        use std::sync::Arc;
+
+        use crate::provider::fake::{FakePayer, FakeTree};
+        use crate::provider::{Backend, ProviderMembership, RegisterCallback, Registry};
+
+        struct UnknownRegistryBounds {
+            calls: Arc<AtomicUsize>,
+        }
+
+        impl Registry for UnknownRegistryBounds {
+            fn get_membership(
+                &self,
+                _: &registry_id::CanonicalRegistryId,
+                _: &str,
+            ) -> Result<Option<ProviderMembership>, ApiError> {
+                Ok(None)
+            }
+
+            fn register_async(
+                &self,
+                _: &registry_id::CanonicalRegistryId,
+                _: &str,
+                _: u64,
+                _: RegisterCallback,
+            ) -> Result<(), ApiError> {
+                Err(ApiError::new(ErrorKind::ProviderFailure, "unused"))
+            }
+
+            fn get_registry_bounds(
+                &self,
+                _: &registry_id::CanonicalRegistryId,
+            ) -> Result<serde_json::Value, ApiError> {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                Err(ApiError::new(
+                    ErrorKind::UnknownRegistry,
+                    "registry is not usable: not_deployed",
+                ))
+            }
+
+            fn check_registry(
+                &self,
+                _: &registry_id::CanonicalRegistryId,
+            ) -> Result<serde_json::Value, ApiError> {
+                Ok(serde_json::json!({ "status": "ok" }))
+            }
+        }
+
+        let _serial = crate::lock(&TEST_GLOBAL_LOCK);
+        crate::worker::reset_for_test();
+        let dir =
+            std::env::temp_dir().join(format!("rln-perm-bounds-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (imp, _store) = imp_with_store(dir.clone());
+        assert!(imp
+            .unlock_keystore("pw".into())
+            .contains(r#""unlocked":true"#));
+        let registry = registry_id::parse("fakens:local:perm-bounds")
+            .unwrap()
+            .canonical;
+        let calls = Arc::new(AtomicUsize::new(0));
+        let reg_impl = Box::leak(Box::new(UnknownRegistryBounds {
+            calls: Arc::clone(&calls),
+        }));
+        let tree_impl = Box::leak(Box::new(FakeTree::default()));
+        let payer_impl = Box::leak(Box::new(FakePayer { balance: Some(0) }));
+        crate::test_support::install_backend(Backend {
+            tree: tree_impl,
+            registry: reg_impl,
+            payer: payer_impl,
+        });
+
+        let ticket = ensure::supersede();
+        ensure::run_with(
+            vec![ensure::Provision {
+                registry: registry.clone(),
+                rate_limit: 100,
+                allocator: None,
+            }],
+            ticket,
+        );
+
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        let step = ensure::progress(&registry).expect("refusal recorded");
+        assert_eq!(step.step, Step::Refused);
+        assert!(step.detail.contains("not_deployed"), "{}", step.detail);
+
+        crate::sealed_store::store::publish(None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_transient_not_submitted_retries_and_reuses_commitment() {
+        let _serial = crate::lock(&TEST_GLOBAL_LOCK);
+        DISCOVERY_RETRY_SECS.store(1, Ordering::SeqCst);
+        let seen_commitments = std::sync::Arc::new(Mutex::new(Vec::<String>::new()));
+        let seen = std::sync::Arc::clone(&seen_commitments);
+        let seen_code = std::sync::Arc::new(Mutex::new(None));
+        let saw_code = std::sync::Arc::clone(&seen_code);
+        let pass = DiscoveryPass::new(
+            "not-submitted-retry",
+            0,
+            Box::new(move |method, call, args, registry| match (method, call) {
+                ("request", 0) => {
+                    crate::lock(&seen)
+                        .push(args["identityCommitment"].as_str().unwrap().to_owned());
+                    Ok(serde_json::json!({
+                        "kind": "not_submitted",
+                        "error": "p: register_member refused: send_failed: sequencer: the transaction was not accepted",
+                        "allocatorPeerId": "p",
+                        "discovered": true,
+                    })
+                    .to_string())
+                }
+                ("request", _) => {
+                    crate::lock(&seen)
+                        .push(args["identityCommitment"].as_str().unwrap().to_owned());
+                    *crate::lock(&saw_code) = ensure::progress(registry).and_then(|p| p.fallback_code);
+                    granted(args)
+                }
+                _ => listed(1),
+            }),
+        );
+        pass.run(&serde_json::json!({}));
+        let step = ensure::progress(&pass.registry).expect("a step is recorded");
+        assert_eq!(step.step, Step::Done, "{}", step.detail);
+        assert_eq!(
+            *crate::lock(&seen_code),
+            Some(FallbackCode::Unavailable),
+            "transient not_submitted must record fallback_code=unavailable and keep retrying"
+        );
+        let commitments = crate::lock(&seen_commitments).clone();
+        assert_eq!(commitments.len(), 2);
+        assert_eq!(
+            commitments[0], commitments[1],
+            "delegated retry must reuse the original identity_commitment"
+        );
+        assert_eq!(pass.counts(), (2, 1, 0, 1));
     }
 }
