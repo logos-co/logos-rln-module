@@ -8,16 +8,23 @@ pub(crate) enum RecordOutcome {
         prior_x: [u8; 32],
         prior_y: [u8; 32],
     },
+    BelowFloor,
 }
 
 type Shares = ([u8; 32], [u8; 32]);
 type EpochBucket = HashMap<[u8; 32], Shares>;
-type RegistryLog = HashMap<u64, EpochBucket>;
 
-static LOG: Mutex<Option<HashMap<String, RegistryLog>>> = Mutex::new(None);
+#[derive(Default)]
+struct RegistryLog {
+    prune_floor: u64,
+    epochs: HashMap<u64, EpochBucket>,
+}
+
+static LOG: Mutex<Option<HashMap<(String, u64), RegistryLog>>> = Mutex::new(None);
 
 pub(crate) fn record_verified(
     registry: &str,
+    epoch_size_sec: u64,
     epoch: u64,
     nullifier: [u8; 32],
     share_x: [u8; 32],
@@ -26,12 +33,15 @@ pub(crate) fn record_verified(
 ) -> RecordOutcome {
     let mut guard = crate::util::lock(&LOG);
     let log = guard.get_or_insert_with(HashMap::new);
-    let epochs = match log.get_mut(registry) {
-        Some(epochs) => epochs,
-        None => log.entry(registry.to_string()).or_default(),
-    };
-    epochs.retain(|&e, _| e >= retain_floor);
-    let bucket = epochs.entry(epoch).or_default();
+    let state = log
+        .entry((registry.to_string(), epoch_size_sec))
+        .or_default();
+    state.prune_floor = state.prune_floor.max(retain_floor);
+    state.epochs.retain(|&e, _| e >= state.prune_floor);
+    if epoch < state.prune_floor {
+        return RecordOutcome::BelowFloor;
+    }
+    let bucket = state.epochs.entry(epoch).or_default();
     match bucket.get(&nullifier).copied() {
         None => {
             bucket.insert(nullifier, (share_x, share_y));
@@ -52,6 +62,7 @@ mod tests {
     use super::*;
 
     const REG: &str = "logos:local:d";
+    const EPOCH_SEC: u64 = 600;
 
     #[test]
     fn fresh_then_duplicate_then_collision() {
@@ -62,14 +73,14 @@ mod tests {
         let (x2, y2) = ([0x12u8; 32], [0x22u8; 32]);
 
         assert!(matches!(
-            record_verified(REG, 100, n, x1, y1, 0),
+            record_verified(REG, EPOCH_SEC, 100, n, x1, y1, 0),
             RecordOutcome::Fresh
         ));
         assert!(matches!(
-            record_verified(REG, 100, n, x1, y1, 0),
+            record_verified(REG, EPOCH_SEC, 100, n, x1, y1, 0),
             RecordOutcome::Duplicate
         ));
-        match record_verified(REG, 100, n, x2, y2, 0) {
+        match record_verified(REG, EPOCH_SEC, 100, n, x2, y2, 0) {
             RecordOutcome::Collision { prior_x, prior_y } => {
                 assert_eq!(prior_x, x1);
                 assert_eq!(prior_y, y1);
@@ -86,16 +97,16 @@ mod tests {
         let (x1, y1) = ([0x31u8; 32], [0x41u8; 32]);
 
         assert!(matches!(
-            record_verified(REG, 100, n, x1, y1, 0),
+            record_verified(REG, EPOCH_SEC, 100, n, x1, y1, 0),
             RecordOutcome::Fresh
         ));
         assert!(matches!(
-            record_verified(REG, 102, n, x1, y1, 101),
+            record_verified(REG, EPOCH_SEC, 102, n, x1, y1, 101),
             RecordOutcome::Fresh
         ));
         assert!(matches!(
-            record_verified(REG, 100, n, x1, y1, 0),
-            RecordOutcome::Fresh
+            record_verified(REG, EPOCH_SEC, 100, n, x1, y1, 0),
+            RecordOutcome::BelowFloor
         ));
     }
 
@@ -109,19 +120,66 @@ mod tests {
         let (x1, y1) = ([0x51u8; 32], [0x61u8; 32]);
 
         assert!(matches!(
-            record_verified(slow, 2_980_000, n, x1, y1, 2_979_999),
+            record_verified(slow, 600, 2_980_000, n, x1, y1, 2_979_999),
             RecordOutcome::Fresh
         ));
         assert!(matches!(
-            record_verified(fast, 178_800_000, n, x1, y1, 178_799_997),
+            record_verified(fast, 10, 178_800_000, n, x1, y1, 178_799_997),
             RecordOutcome::Fresh
         ));
         assert!(
             matches!(
-                record_verified(slow, 2_980_000, n, x1, y1, 2_979_999),
+                record_verified(slow, 600, 2_980_000, n, x1, y1, 2_979_999),
                 RecordOutcome::Duplicate
             ),
             "the fast registry's prune floor emptied the slow registry's log"
         );
+    }
+
+    #[test]
+    fn widened_gap_never_resurrects_pruned_epoch() {
+        let _serial = crate::util::lock(&crate::test_support::TEST_GLOBAL_LOCK);
+        reset_for_test();
+        let n = [0xd4u8; 32];
+        let (x1, y1) = ([0x71u8; 32], [0x81u8; 32]);
+        let (x2, y2) = ([0x72u8; 32], [0x82u8; 32]);
+
+        assert!(matches!(
+            record_verified(REG, EPOCH_SEC, 100, n, x1, y1, 99),
+            RecordOutcome::Fresh
+        ));
+        assert!(matches!(
+            record_verified(REG, EPOCH_SEC, 102, n, x1, y1, 101),
+            RecordOutcome::Fresh
+        ));
+        assert!(matches!(
+            record_verified(REG, EPOCH_SEC, 100, n, x2, y2, 95),
+            RecordOutcome::BelowFloor
+        ));
+        assert!(matches!(
+            record_verified(REG, EPOCH_SEC, 101, n, x1, y1, 95),
+            RecordOutcome::Fresh
+        ));
+    }
+
+    #[test]
+    fn log_is_isolated_by_epoch_size_sec() {
+        let _serial = crate::util::lock(&crate::test_support::TEST_GLOBAL_LOCK);
+        reset_for_test();
+        let n = [0xe5u8; 32];
+        let (x1, y1) = ([0x91u8; 32], [0xa1u8; 32]);
+
+        assert!(matches!(
+            record_verified(REG, 600, 100, n, x1, y1, 99),
+            RecordOutcome::Fresh
+        ));
+        assert!(matches!(
+            record_verified(REG, 10, 6_000, n, x1, y1, 5_997),
+            RecordOutcome::Fresh
+        ));
+        assert!(matches!(
+            record_verified(REG, 600, 100, n, x1, y1, 99),
+            RecordOutcome::Duplicate
+        ));
     }
 }

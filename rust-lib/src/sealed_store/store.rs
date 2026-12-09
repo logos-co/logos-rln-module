@@ -261,7 +261,7 @@ impl Store {
             ));
         }
 
-        if cred_count == 0 {
+        if inner.sealed.is_none() {
             let params =
                 provision_params().map_err(|e| ApiError::internal(format!("kdf params: {e}")))?;
             let keys = derive_keys(password, &params)?;
@@ -426,6 +426,21 @@ impl Store {
                 "unlock_keystore before registering",
             ));
         }
+        let Some(sealed) = inner.sealed.as_ref() else {
+            return Err(ApiError::internal("sealed store is not provisioned"));
+        };
+        if !sealed.credentials.contains_key(hash)
+            && (sealed.credentials.len() >= format::MAX_CREDENTIALS
+                || inner.sections.len() >= format::MAX_SECTIONS)
+        {
+            return Err(ApiError::new(
+                ErrorKind::Permanent,
+                format!(
+                    "keystore credential limit reached ({})",
+                    format::MAX_CREDENTIALS
+                ),
+            ));
+        }
         let was_census_quarantined = inner.census_quarantined.remove(hash);
         let was_keyed_quarantined = inner.keyed_quarantined.remove(hash);
         let section_added = if was_census_quarantined || was_keyed_quarantined {
@@ -588,6 +603,25 @@ impl Store {
                             | MembershipState::Expired
                             | MembershipState::Unknown
                     )
+            })
+            .map(Arc::clone)
+            .collect()
+    }
+
+    pub fn adoptable_failed_records(&self) -> Vec<Arc<MembershipRecord>> {
+        let snap = self.snapshot_arc();
+        snap.records
+            .values()
+            .filter(|r| {
+                !r.quarantined
+                    && r.cache.state == MembershipState::Failed
+                    && r.cache.first_active_at.is_none()
+                    && !snap.records.values().any(|other| {
+                        !other.quarantined
+                            && other.cache.state.is_live()
+                            && other.identity.registry_id == r.identity.registry_id
+                            && other.identity.rln_identifier == r.identity.rln_identifier
+                    })
             })
             .map(Arc::clone)
             .collect()
@@ -1788,21 +1822,40 @@ mod tests {
             "provisioning is exactly one KDF run"
         );
         let uuid1 = uuid_of(&sealed_path);
+        let verifier1 = read_json(&sealed_path)["verifier"]
+            .as_str()
+            .unwrap()
+            .to_string();
         store.lock();
 
         let before = crypto::kdf_runs();
-        assert_eq!(store.unlock("pw2").unwrap(), 0);
+        let denied = store.unlock("pw2");
+        assert!(
+            matches!(denied, Err(e) if e.kind == ErrorKind::BadPassword),
+            "a provisioned empty store must reject a wrong password"
+        );
         assert_eq!(crypto::kdf_runs(), before + 1);
+        assert!(!store.is_unlocked());
         assert_eq!(
             uuid_of(&sealed_path),
             uuid1,
-            "re-provisioning must keep the uuid"
+            "failed unlock must keep the uuid"
         );
+        assert_eq!(
+            read_json(&sealed_path)["verifier"],
+            verifier1,
+            "failed unlock must not rewrite the verifier"
+        );
+
+        let before = crypto::kdf_runs();
+        assert_eq!(store.unlock("pw1").unwrap(), 0);
+        assert_eq!(crypto::kdf_runs(), before + 1);
+        assert_eq!(uuid_of(&sealed_path), uuid1);
 
         let hash = insert_membership(&store, &registry, &commitment);
         store.lock();
         let before = crypto::kdf_runs();
-        let denied = store.unlock("pw1");
+        let denied = store.unlock("pw2");
         assert!(matches!(denied, Err(e) if e.kind == ErrorKind::BadPassword));
         assert_eq!(
             crypto::kdf_runs(),
@@ -1810,7 +1863,7 @@ mod tests {
             "a verify is exactly one KDF run"
         );
         let before = crypto::kdf_runs();
-        assert_eq!(store.unlock("pw2").unwrap(), 1);
+        assert_eq!(store.unlock("pw1").unwrap(), 1);
         assert_eq!(crypto::kdf_runs(), before + 1);
         assert!(store.unseal_credential(&hash).is_ok());
 
@@ -2860,6 +2913,174 @@ mod tests {
         );
 
         store.close();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unlock_rejects_wrong_password_on_empty_store_without_disturbing_open_session() {
+        let _serial = crate::util::lock(&SERIAL);
+        let dir = test_dir("empty-session-intact");
+        let registry = format!("logos:local:{}", "ef".repeat(32));
+        let commitment = [0x63u8; 32];
+
+        let store = Store::open(dir.clone()).unwrap();
+        assert_eq!(store.unlock("owner-pw").unwrap(), 0);
+        assert!(store.is_unlocked());
+
+        let err = store.unlock("wrong-pw").unwrap_err();
+        assert_eq!(err.kind, ErrorKind::BadPassword);
+        assert!(store.is_unlocked(), "active session must stay open");
+        assert_eq!(
+            store.session_password().as_deref().map(String::as_str),
+            Some("owner-pw"),
+            "wrong password must not replace the owner's open session"
+        );
+
+        let hash = insert_membership(&store, &registry, &commitment);
+        store.lock();
+        assert_eq!(store.unlock("owner-pw").unwrap(), 1);
+        assert!(store.unseal_credential(&hash).is_ok());
+
+        store.close();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn insert_rejects_past_max_credentials_without_corrupting_store() {
+        let _serial = crate::util::lock(&SERIAL);
+        let dir = test_dir("max-credentials");
+        let registry = format!("logos:local:{}", "ee".repeat(32));
+
+        let store = Store::open(dir.clone()).unwrap();
+        store.unlock("pw").unwrap();
+        store.close();
+        drop(store);
+
+        let make_entry = |i: usize| -> ([u8; 32], String) {
+            let mut c = [0u8; 32];
+            c[..8].copy_from_slice(&(i as u64).to_le_bytes());
+            let hash = registry_id::membership_hash(&registry, &c);
+            (c, hash)
+        };
+
+        let mut sealed: SealedFile =
+            serde_json::from_str(&std::fs::read_to_string(dir.join(format::SEALED_FILE)).unwrap())
+                .unwrap();
+        let keys = derive_keys("pw", &sealed.kdf).unwrap();
+        let uuid: [u8; 16] = hex_to_vec(&sealed.store_uuid).unwrap().try_into().unwrap();
+        let mut sections = BTreeMap::new();
+        let mut section_macs = BTreeMap::new();
+
+        for i in 0..(format::MAX_CREDENTIALS - 1) {
+            let (commitment, hash) = make_entry(i);
+            let identity = identity_for(&registry, &commitment);
+            let cred = credential_for(&registry, &commitment);
+            let plaintext = credential_plaintext(&cred).unwrap();
+            let aad = format::credential_aad(&hash, &identity, &uuid);
+            let (nonce, ct) = crypto::seal(&keys.seal, &aad, &plaintext).unwrap();
+            sealed.credentials.insert(
+                hash.clone(),
+                SealedEntry {
+                    identity,
+                    nonce: bytes_to_hex(&nonce),
+                    ct: bytes_to_hex(&ct),
+                },
+            );
+            let mac = format::mac(
+                &keys.ledger,
+                &format::section_mac_payload(&hash, 0, 0, &[], &uuid),
+            );
+            section_macs.insert(hash.clone(), mac);
+            sections.insert(
+                hash,
+                Section {
+                    epoch_size_sec: 0,
+                    prune_floor: 0,
+                    allocations: Vec::new(),
+                    mac: bytes_to_hex(&mac),
+                },
+            );
+        }
+        let root_mac = format::mac(
+            &keys.ledger,
+            &format::root_mac_payload(&section_macs, &uuid),
+        );
+        let allocs = AllocationsFile {
+            format: format::FORMAT_ALLOCATIONS.to_string(),
+            version: format::FORMAT_VERSION,
+            store_uuid: sealed.store_uuid.clone(),
+            sections,
+            root_mac: bytes_to_hex(&root_mac),
+        };
+        fs::write_durable_json(&dir, format::SEALED_FILE, &sealed).unwrap();
+        fs::write_durable_json(&dir, format::ALLOCATIONS_FILE, &allocs).unwrap();
+
+        let store = Store::open(dir.clone()).unwrap();
+        assert_eq!(store.unlock("pw").unwrap(), format::MAX_CREDENTIALS - 1);
+
+        let (last_commitment, last_hash) = make_entry(format::MAX_CREDENTIALS - 1);
+        store
+            .insert(
+                &last_hash,
+                identity_for(&registry, &last_commitment),
+                &credential_for(&registry, &last_commitment),
+                100,
+            )
+            .expect("the 1024th credential must fit");
+        assert_eq!(store.epoch_size_bindings().len(), format::MAX_CREDENTIALS);
+
+        let sealed_before = std::fs::read(dir.join(format::SEALED_FILE)).unwrap();
+        let alloc_before = std::fs::read(dir.join(format::ALLOCATIONS_FILE)).unwrap();
+
+        let (over_commitment, over_hash) = make_entry(format::MAX_CREDENTIALS);
+        let err = store
+            .insert(
+                &over_hash,
+                identity_for(&registry, &over_commitment),
+                &credential_for(&registry, &over_commitment),
+                100,
+            )
+            .unwrap_err();
+        assert_eq!(err.kind, ErrorKind::Permanent);
+        assert!(
+            err.message.contains(&format!(
+                "keystore credential limit reached ({})",
+                format::MAX_CREDENTIALS
+            )),
+            "got: {}",
+            err.message
+        );
+        assert!(store.membership(&over_hash).is_none());
+        assert_eq!(store.epoch_size_bindings().len(), format::MAX_CREDENTIALS);
+        assert_eq!(
+            std::fs::read(dir.join(format::SEALED_FILE)).unwrap(),
+            sealed_before
+        );
+        assert_eq!(
+            std::fs::read(dir.join(format::ALLOCATIONS_FILE)).unwrap(),
+            alloc_before
+        );
+
+        let (first_commitment, first_hash) = make_entry(0);
+        store
+            .insert(
+                &first_hash,
+                identity_for(&registry, &first_commitment),
+                &credential_for(&registry, &first_commitment),
+                200,
+            )
+            .expect("re-inserting an existing hash at cap must still be allowed");
+
+        store.close();
+        drop(store);
+
+        let reopened = Store::open(dir.clone()).unwrap();
+        assert_eq!(
+            reopened.unlock("pw").unwrap(),
+            format::MAX_CREDENTIALS,
+            "all 1024 entries must survive reopen without quarantine or cap failure"
+        );
+        reopened.close();
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

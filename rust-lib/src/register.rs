@@ -500,6 +500,7 @@ pub(crate) fn register_scoped(
                 ));
             }
         }
+        Err(e) if !is_retryable_submit_error(&e) => return Err(e),
         Err(e) => eprintln!("register: bounds pre-check skipped: {}", e.message),
     }
 
@@ -1488,5 +1489,87 @@ mod tests {
                 "{permanent_err}"
             );
         }
+    }
+
+    #[test]
+    fn register_scoped_fails_closed_on_unknown_registry_bounds_without_inserting() {
+        use crate::provider::fake::{FakePayer, FakeTree};
+        use crate::provider::{Backend, ProviderMembership, RegisterCallback, Registry};
+
+        struct UnknownBoundsRegistry;
+
+        impl Registry for UnknownBoundsRegistry {
+            fn get_membership(
+                &self,
+                _: &registry_id::CanonicalRegistryId,
+                _: &str,
+            ) -> Result<Option<ProviderMembership>, ApiError> {
+                unreachable!("get_membership should not be called")
+            }
+
+            fn register_async(
+                &self,
+                _: &registry_id::CanonicalRegistryId,
+                _: &str,
+                _: u64,
+                _: RegisterCallback,
+            ) -> Result<(), ApiError> {
+                panic!("register_async must not be called when get_registry_bounds fails closed")
+            }
+
+            fn get_registry_bounds(
+                &self,
+                registry: &registry_id::CanonicalRegistryId,
+            ) -> Result<serde_json::Value, ApiError> {
+                Err(ApiError::new(
+                    ErrorKind::UnknownRegistry,
+                    format!("{}: unknown network", registry.canonical),
+                ))
+            }
+
+            fn check_registry(
+                &self,
+                _: &registry_id::CanonicalRegistryId,
+            ) -> Result<serde_json::Value, ApiError> {
+                unreachable!("check_registry should not be called")
+            }
+        }
+
+        let _serial = crate::lock(&TEST_GLOBAL_LOCK);
+        let dir = std::env::temp_dir().join(format!(
+            "rln-bounds-unknown-reg-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (imp, store) = imp_with_store(dir.clone());
+        assert!(imp
+            .unlock_keystore("pw".into())
+            .contains(r#""unlocked":true"#));
+
+        crate::test_support::install_backend(Backend {
+            tree: Box::leak(Box::new(FakeTree::default())),
+            registry: Box::leak(Box::new(UnknownBoundsRegistry)),
+            payer: Box::leak(Box::new(FakePayer::default())),
+        });
+
+        let registry = "fakens:local:unknown-reg";
+        let parsed = registry_id::parse(registry).unwrap();
+        let err = register_scoped(Ok(Arc::clone(&store)), &parsed, &"ef".repeat(32), 100, None)
+            .unwrap_err();
+        *crate::lock(&crate::test_support::INSTALLED_BACKEND) = None;
+
+        assert_eq!(err.kind, ErrorKind::UnknownRegistry);
+        assert!(
+            err.message.contains("unknown network"),
+            "got: {}",
+            err.message
+        );
+        assert!(
+            store.records_for(&parsed.canonical).is_empty(),
+            "fail-closed UnknownRegistry must not mint or insert a credential"
+        );
+
+        sealed_store::store::publish(None);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

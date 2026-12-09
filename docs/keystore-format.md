@@ -12,7 +12,7 @@ All files live in `<instance_persistence_path>/`, mode 0600.
 
 | File | Trust class | Durability |
 |---|---|---|
-| `rln_sealed.json` | encrypted + AEAD-authenticated: header (KDF params, salt, verifier, store_uuid) and, per membership, a plaintext identity block + the XChaCha20-Poly1305-sealed credential | fsync ordering; rewritten only on insert and empty-store provisioning |
+| `rln_sealed.json` | encrypted + AEAD-authenticated: header (KDF params, salt, verifier, store_uuid) and, per membership, a plaintext identity block + the XChaCha20-Poly1305-sealed credential | fsync ordering; rewritten only on insert and first-unlock provisioning |
 | `rln_allocations.json` | plaintext but authenticated: per-membership counter sections (allocations, epoch_size_sec, prune_floor) each with an HMAC, plus a root MAC over the section MACs | fsync ordering; one small rewrite per reservation, completed **before** the slot is returned |
 | `rln_cache.json` | plaintext, unauthenticated, poller-owned: registry-derived state the poller re-heals (state, leaf_index, rate_limit, failure fields, first_active_at) | rename-atomic only, no fsync — loss is always recoverable from the registry |
 | `rln_keystore.lock` | advisory OS lock sentinel; the name is shared with the ≥0.5.0 formats so those binaries and this one cannot run concurrently in one directory — never rename it | — |
@@ -48,9 +48,10 @@ on filesystems that report fsync unsupported, loudly.
    census** (membership-hash recomputation, parse caps) refuses with
    `internal` + restore guidance before any key derivation — a vacuous
    password match must never adopt a password.
-2. One KDF run. An empty store (re-)provisions the header with the offered
-   password (trust-on-first-use, recorded durably; the store_uuid is kept
-   across re-provisioning) — the first insert freezes the verifier.
+2. One KDF run. Only a never-provisioned store (`rln_sealed.json` absent)
+   provisions the header with the offered password (trust-on-first-use,
+   recorded durably); subsequent unlocks always verify against the stored
+   verifier even when the store holds 0 credentials.
 3. Verifier check, constant-time → `bad_password` on mismatch.
 4. Keyed pass, only after the verifier passes: every credential is
    AEAD-opened (failure → that membership quarantined), every section MAC
