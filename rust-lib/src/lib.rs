@@ -54,7 +54,7 @@ use membership_api::{
 };
 use proof_api::{
     generate_proof_impl, generate_proof_with, get_epoch_quota_impl, get_registry_parameters_impl,
-    validate_proof_impl, validate_proof_with, SignalArg,
+    release_message_id_impl, validate_proof_impl, validate_proof_with, SignalArg,
 };
 use register::register_impl;
 use scope::{backend_of, parse_registry, records_for_registry};
@@ -610,6 +610,22 @@ impl RlnModule for RlnModuleImpl {
             &registry_id,
             &rln_identifier_hex,
             &timestamp,
+        ))
+    }
+
+    fn release_message_id(
+        &self,
+        registry_id: String,
+        rln_identifier_hex: String,
+        epoch: i64,
+        message_id: i64,
+    ) -> Result<serde_json::Value, String> {
+        reply_result(release_message_id_impl(
+            self.store(),
+            &registry_id,
+            &rln_identifier_hex,
+            epoch,
+            message_id,
         ))
     }
 
