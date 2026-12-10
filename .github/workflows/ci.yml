@@ -20,7 +20,7 @@ jobs:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
 
       - name: Setup Nix and Logos cache
-        uses: logos-co/setup-nix-cache-action@c3ebf5b2c9efbae4324a497db5d0aa2b5163d3b # v1
+        uses: logos-co/setup-nix-cache-action@c3ebf5b2c9efbae4324a6497db5d0aa2b5163d3b # v1
 
       - name: Install Rust toolchain
         run: rustup update stable && rustup default stable && rustup component add rustfmt clippy
@@ -60,7 +60,7 @@ jobs:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
 
       - name: Setup Nix and Logos cache
-        uses: logos-co/setup-nix-cache-action@c3ebf5b2c9efbae4324a497db5d0aa2b5163d3b # v1
+        uses: logos-co/setup-nix-cache-action@c3ebf5b2c9efbae4324a6497db5d0aa2b5163d3b # v1
         with:
           attic-token-ci: ${{ github.ref != 'refs/heads/main' && secrets.ATTIC_TOKEN_CI || '' }}
           attic-token-public: ${{ github.ref == 'refs/heads/main' && secrets.ATTIC_TOKEN_PUBLIC || '' }}
