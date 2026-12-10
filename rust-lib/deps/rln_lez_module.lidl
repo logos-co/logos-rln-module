@@ -6,7 +6,7 @@
 ; via metadata.json dependency_overrides; logos-lidl-gen turns it into the
 ; typed RlnLezModuleClient provider.rs calls.
 module rln_lez_module {
-  version "6.3.0"
+  version "6.3.1"
 
   ; All replies are compact JSON strings; "" is the error value.
 

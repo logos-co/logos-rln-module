@@ -54,26 +54,31 @@ pub(crate) fn get_membership_state_impl(
         ScopeState::Ambiguous(why) => {
             return Err(ApiError::new(ErrorKind::AmbiguousSelection, why))
         }
-        ScopeState::One(r)
-            if !r.cache.state.is_live()
-                && r.cache
-                    .failed_reason
-                    .as_deref()
-                    .is_some_and(|w| w.starts_with(crate::register::ALLOCATION_FAILED))
-                && ensure::is_running(&registry.canonical) =>
-        {
-            return ok_json(
-                views::MembershipStateView::unknown(&registry.canonical)
-                    .with_provisioning(provisioning_view(&registry.canonical)),
-            )
-        }
         ScopeState::One(r) => r,
     };
     let hash = &record.hash;
+    let masked_allocation_failure = !record.cache.state.is_live()
+        && record
+            .cache
+            .failed_reason
+            .as_deref()
+            .is_some_and(|w| w.starts_with(crate::register::ALLOCATION_FAILED))
+        && ensure::is_running(&registry.canonical);
 
-    let pm = backend
+    let pm = match backend
         .registry
-        .get_membership(&registry, &record.identity.identity_commitment)?;
+        .get_membership(&registry, &record.identity.identity_commitment)
+    {
+        Ok(Some(pm)) => Some(pm),
+        Ok(None) | Err(_) if masked_allocation_failure => {
+            return ok_json(
+                views::MembershipStateView::unknown(&registry.canonical)
+                    .with_provisioning(provisioning_view(&registry.canonical)),
+            );
+        }
+        Ok(None) => None,
+        Err(e) => return Err(e),
+    };
     let registry_state = pm.as_ref().map(|p| p.state);
     let merged = lifecycle::merge_state(Some(record), registry_state, now_unix());
 
@@ -291,6 +296,74 @@ mod tests {
             );
         }
         assert!(get_membership_state_impl(imp.store(), &registry, &rid).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_allocator_refusal_that_landed_on_chain_is_adopted_before_masking() {
+        use crate::provider::fake::{self, FakePayer, FakeRegistry, FakeTree};
+        let _serial = crate::lock(&TEST_GLOBAL_LOCK);
+        let dir = std::env::temp_dir().join(format!(
+            "rln-adopt-before-mask-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (imp, store) = imp_with_store(dir.clone());
+        store.unlock("pw").unwrap();
+        let registry = "fakens:local:adoptmask";
+        let canonical = registry_id::parse(registry).unwrap().canonical;
+        let rid = "b3".repeat(32);
+        seed_membership(
+            &store,
+            "hm",
+            &canonical,
+            &"46".repeat(32),
+            "",
+            &"f8".repeat(32),
+            MembershipState::Failed,
+            0,
+            100,
+        );
+        store
+            .update_cache("hm", |m| {
+                m.failed_reason = Some("allocation_failed: dial failed".into());
+            })
+            .unwrap();
+        let _pass = ensure::ActivePass::enter(&canonical);
+        ensure::mark_requested(&canonical);
+
+        // Still absent on-chain: masked as unknown with provisioning step.
+        crate::test_support::install_backend(fake::backend(
+            FakeTree::default(),
+            FakeRegistry {
+                membership: Some(None),
+                bounds: None,
+            },
+            FakePayer::default(),
+        ));
+        let out = get_membership_state_impl(imp.store(), registry, &rid).unwrap();
+        assert_eq!(out["state"], serde_json::json!("unknown"), "got: {out}");
+        assert!(out.get("provisioning").is_some(), "got: {out}");
+
+        // Once registered externally on-chain, get_membership_state promotes immediately.
+        crate::test_support::install_backend(fake::backend(
+            FakeTree::default(),
+            FakeRegistry {
+                membership: Some(Some((MembershipState::Active, Some(82), 600))),
+                bounds: None,
+            },
+            FakePayer::default(),
+        ));
+        let out = get_membership_state_impl(imp.store(), registry, &rid).unwrap();
+        assert_eq!(out["state"], serde_json::json!("active"), "got: {out}");
+        assert_eq!(out["leaf_index"], serde_json::json!(82), "got: {out}");
+        assert_eq!(out["rate_limit"], serde_json::json!(600), "got: {out}");
+        let rec = store.membership("hm").unwrap();
+        assert_eq!(rec.cache.state, MembershipState::Active);
+        assert_eq!(rec.cache.leaf_index, Some(82));
+        assert!(rec.cache.failed_reason.is_none());
+
+        crate::sealed_store::store::publish(None);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

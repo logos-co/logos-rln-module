@@ -321,6 +321,7 @@ pub(crate) fn validate_proof_with(
     let retain_floor = now_epoch.saturating_sub(gap);
     let view = match nullifier_log::record_verified(
         &registry.canonical,
+        size,
         expected_epoch,
         rlp.nullifier(),
         rlp.share_x(),
@@ -329,6 +330,7 @@ pub(crate) fn validate_proof_with(
     ) {
         nullifier_log::RecordOutcome::Fresh => views::VerdictReply::verdict("valid"),
         nullifier_log::RecordOutcome::Duplicate => views::VerdictReply::verdict("duplicate"),
+        nullifier_log::RecordOutcome::BelowFloor => views::VerdictReply::verdict("invalid"),
         nullifier_log::RecordOutcome::Collision { prior_x, prior_y } => {
             let recovered_secret = proof::recover_identity_secret_hex(
                 (prior_x, prior_y),
@@ -1527,5 +1529,49 @@ mod tests {
         );
 
         close_membership(&opened);
+    }
+
+    #[test]
+    fn validate_proof_returns_invalid_on_below_floor_after_widening_gap() {
+        let _serial = crate::lock(&TEST_GLOBAL_LOCK);
+        nullifier_log::reset_for_test();
+        start_impl(r#"{"epoch_size_sec": 600, "max_epoch_gap": 1}"#).unwrap();
+
+        let registry = format!("logos:local:{}", "ee".repeat(32));
+        let rln_id = [9u8; 32];
+        let rln_id_hex = registry_id::bytes_to_hex(&rln_id);
+        let now_epoch = rate_limit::current_epoch(now_unix(), epoch_size().unwrap());
+
+        let cur_sig = b"current-epoch-signal";
+        let cur_proof = proof::generate_for_test(&[7u8; 32], cur_sig, now_epoch, &rln_id);
+        roots::set_window_for_test(&registry, vec![cur_proof.root()], now_unix());
+        let first = validate_proof_impl(
+            &registry,
+            &rln_id_hex,
+            &registry_id::bytes_to_hex(cur_sig),
+            &(now_epoch * 600).to_string(),
+            &cur_proof.to_json().to_string(),
+        )
+        .unwrap();
+        assert_eq!(first, serde_json::json!({ "verdict": "valid" }));
+
+        start_impl(r#"{"epoch_size_sec": 600, "max_epoch_gap": 2}"#).unwrap();
+        let old_epoch = now_epoch - 2;
+        let old_sig = b"re-admitted-epoch-signal";
+        let old_proof = proof::generate_for_test(&[7u8; 32], old_sig, old_epoch, &rln_id);
+        roots::set_window_for_test(&registry, vec![old_proof.root()], now_unix());
+
+        let out = validate_proof_impl(
+            &registry,
+            &rln_id_hex,
+            &registry_id::bytes_to_hex(old_sig),
+            &(old_epoch * 600).to_string(),
+            &old_proof.to_json().to_string(),
+        )
+        .unwrap();
+        assert_eq!(out, serde_json::json!({ "verdict": "invalid" }));
+
+        nullifier_log::reset_for_test();
+        start_impl(r#"{"epoch_size_sec": 600}"#).unwrap();
     }
 }
