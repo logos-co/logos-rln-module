@@ -36,7 +36,16 @@ pub(crate) fn record_verified(
     let state = log
         .entry((registry.to_string(), epoch_size_sec))
         .or_default();
-    state.prune_floor = state.prune_floor.max(retain_floor);
+    let highest_pruned_plus_one = state
+        .epochs
+        .keys()
+        .copied()
+        .filter(|&e| e < retain_floor)
+        .map(|e| e.saturating_add(1))
+        .max();
+    if let Some(h) = highest_pruned_plus_one {
+        state.prune_floor = state.prune_floor.max(retain_floor.min(h));
+    }
     state.epochs.retain(|&e, _| e >= state.prune_floor);
     if epoch < state.prune_floor {
         return RecordOutcome::BelowFloor;
@@ -180,6 +189,79 @@ mod tests {
         assert!(matches!(
             record_verified(REG, 600, 100, n, x1, y1, 99),
             RecordOutcome::Duplicate
+        ));
+    }
+
+    #[test]
+    fn forward_clock_spike_does_not_brick_normal_epochs() {
+        let _serial = crate::util::lock(&crate::test_support::TEST_GLOBAL_LOCK);
+        reset_for_test();
+        let n = [0xf6u8; 32];
+        let (x1, y1) = ([0xa1u8; 32], [0xb1u8; 32]);
+
+        assert!(matches!(
+            record_verified(REG, EPOCH_SEC, 100, n, x1, y1, 99),
+            RecordOutcome::Fresh
+        ));
+        assert!(matches!(
+            record_verified(REG, EPOCH_SEC, 1_000_000, n, x1, y1, 999_999),
+            RecordOutcome::Fresh
+        ));
+        assert!(
+            matches!(
+                record_verified(REG, EPOCH_SEC, 101, n, x1, y1, 100),
+                RecordOutcome::Fresh
+            ),
+            "a forward clock spike must not brick subsequent normal epochs"
+        );
+        assert!(
+            matches!(
+                record_verified(REG, EPOCH_SEC, 100, n, x1, y1, 95),
+                RecordOutcome::BelowFloor
+            ),
+            "pruned epoch 100 must remain rejected after the clock returns"
+        );
+    }
+
+    #[test]
+    fn forward_clock_spike_on_empty_log_leaves_floor_at_zero() {
+        let _serial = crate::util::lock(&crate::test_support::TEST_GLOBAL_LOCK);
+        reset_for_test();
+        let n = [0xf7u8; 32];
+        let (x1, y1) = ([0xa2u8; 32], [0xb2u8; 32]);
+
+        assert!(matches!(
+            record_verified(REG, EPOCH_SEC, 1_000_000, n, x1, y1, 999_999),
+            RecordOutcome::Fresh
+        ));
+        assert!(matches!(
+            record_verified(REG, EPOCH_SEC, 100, n, x1, y1, 99),
+            RecordOutcome::Fresh
+        ));
+    }
+
+    #[test]
+    fn two_forward_spikes_do_not_drag_floor_to_spiked_clock() {
+        let _serial = crate::util::lock(&crate::test_support::TEST_GLOBAL_LOCK);
+        reset_for_test();
+        let n = [0xf8u8; 32];
+        let (x1, y1) = ([0xa3u8; 32], [0xb3u8; 32]);
+
+        assert!(matches!(
+            record_verified(REG, EPOCH_SEC, 100, n, x1, y1, 99),
+            RecordOutcome::Fresh
+        ));
+        assert!(matches!(
+            record_verified(REG, EPOCH_SEC, 1_000_000, n, x1, y1, 999_999),
+            RecordOutcome::Fresh
+        ));
+        assert!(matches!(
+            record_verified(REG, EPOCH_SEC, 1_000_000, n, x1, y1, 999_999),
+            RecordOutcome::Duplicate
+        ));
+        assert!(matches!(
+            record_verified(REG, EPOCH_SEC, 102, n, x1, y1, 101),
+            RecordOutcome::Fresh
         ));
     }
 }
