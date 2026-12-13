@@ -179,6 +179,32 @@ fn tick(refresh_states: bool) {
         }
     }
 
+    let adoptable = match sealed::current() {
+        Some(store) => store.adoptable_failed_records(),
+        None => return,
+    };
+    for record in adoptable {
+        let hash = &record.hash;
+        let expected = record.cache.state;
+        if let Some(Some(pm)) = observe(&record) {
+            if pm.state.is_usable() {
+                match apply_observed(hash, expected, &pm) {
+                    Err(e) => {
+                        eprintln!("membership poller: adopt update failed: {}", e.message)
+                    }
+                    Ok(Some(prior)) => {
+                        lifecycle::emit_transition(hash, &record, prior, pm.state);
+                        eprintln!(
+                            "membership poller: adopted previously failed {hash} found {:?} at leaf {:?}",
+                            pm.state, pm.leaf_index
+                        );
+                    }
+                    Ok(None) => {}
+                }
+            }
+        }
+    }
+
     refresh_paths();
 }
 
@@ -593,6 +619,81 @@ mod tests {
             poller::absent_verdict(&store.membership("never").unwrap()),
             (MembershipState::Failed, "not_on_registry")
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn poller_adopts_never_active_failed_record_found_on_chain_and_warms_path() {
+        use crate::provider::fake::{self, FakePayer, FakeRegistry, FakeTree};
+        let _serial = crate::lock(&TEST_GLOBAL_LOCK);
+        crate::worker::reset_for_test();
+        let dir = std::env::temp_dir().join(format!(
+            "rln-poller-adopt-failed-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (_imp, store) = imp_with_store(dir.clone());
+        store.unlock("pw").unwrap();
+        let hash = "poller-adopt-failed-slot";
+        seed_membership(
+            &store,
+            hash,
+            "fakens:local:polleradopt",
+            &"5b".repeat(32),
+            "",
+            &format!("01{}", "00".repeat(31)),
+            MembershipState::Failed,
+            0,
+            100,
+        );
+        store
+            .update_cache(hash, |m| {
+                m.failed_reason = Some("allocation_failed: dial failed".into());
+                m.retryable = Some(true);
+            })
+            .unwrap();
+
+        // When still absent on-chain, failed_reason must stay intact.
+        crate::test_support::install_backend(fake::backend(
+            FakeTree::default(),
+            FakeRegistry {
+                membership: Some(None),
+                bounds: None,
+            },
+            FakePayer::default(),
+        ));
+        poller::tick(true);
+        let rec = store.membership(hash).unwrap();
+        assert_eq!(rec.cache.state, MembershipState::Failed);
+        assert_eq!(
+            rec.cache.failed_reason.as_deref(),
+            Some("allocation_failed: dial failed")
+        );
+
+        // Once the commitment lands on-chain, the refresh tick adopts it and warms its path.
+        install_partial_tree(&"00".repeat(32), MembershipState::Active);
+        poller::tick(true);
+        let rec = store.membership(hash).unwrap();
+        assert_eq!(rec.cache.state, MembershipState::Active);
+        assert_eq!(rec.cache.leaf_index, Some(3));
+        assert!(rec.cache.failed_reason.is_none());
+        assert!(crate::proof::partial_slot_fingerprint(hash).is_some());
+
+        // Another failed record on the same scope is skipped now that a live record exists.
+        seed_membership(
+            &store,
+            "poller-adopt-second",
+            "fakens:local:polleradopt",
+            &"5c".repeat(32),
+            "",
+            &format!("02{}", "00".repeat(31)),
+            MembershipState::Failed,
+            0,
+            100,
+        );
+        assert!(store.adoptable_failed_records().is_empty());
+
+        crate::sealed_store::store::publish(None);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

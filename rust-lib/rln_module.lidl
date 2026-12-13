@@ -41,7 +41,7 @@
 ; Events are a third channel, pushed over the lp event stream rather than
 ; returned from a call — see the events section below.
 module rln_module {
-  version "0.20.2"
+  version "0.20.3"
   description "RLN Membership Management Module"
   category "blockchain"
   depends [rln_lez_module, membership_allocation_client_module]
@@ -128,7 +128,10 @@ module rln_module {
 
   ; Open (create-if-absent) the keystore at the instance persistence path
   ; and hold the session password in memory (needed to seal credentials on
-  ; register and unseal them on generate_proof). {"membership_count":N,
+  ; register and unseal them on generate_proof). First unlock on an
+  ; unprovisioned directory provisions the header (trust-on-first-use);
+  ; subsequent unlocks always verify against the stored constant-time
+  ; verifier, even with 0 credentials. {"membership_count":N,
   ; "unlocked":true}; bad_password when the password fails the keystore's
   ; constant-time verifier. Reads (get_memberships, get_membership_state)
   ; work without unlocking — the identity and counter metadata is
@@ -463,9 +466,9 @@ module rln_module {
   ; ("existing") OMITS the field entirely: the live secret is not
   ; re-released on every call. Errors: keychain_unavailable (no stored
   ; secret while the keystore is already PROVISIONED — a USER-owned store,
-  ; whether or not it holds credentials yet; it never invents a secret
-  ; over one, and unlocking an empty provisioned store would rekey the
-  ; user's password away; or the secret FILE is present but unreadable,
+  ; whether or not it holds credentials yet; it is already bound to the
+  ; user's verifier and auto-unlock never invents a secret over one; or the
+  ; secret FILE is present but unreadable,
   ; which blocks self-provisioning rather than overwriting it, the reason
   ; named in the message; or auto-unlock is disabled by the env var),
   ; bad_password (stored secret fails the keystore verifier — manual-era

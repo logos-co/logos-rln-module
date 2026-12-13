@@ -392,6 +392,72 @@ pub(crate) fn delegated_submit_callback(
 pub(crate) static REGISTER_IN_FLIGHT: Mutex<Option<std::collections::HashSet<(String, String)>>> =
     Mutex::new(None);
 
+const MAX_FUNDED_PER_REGISTRY_ENV: &str = "RLN_MAX_FUNDED_PER_REGISTRY";
+pub(crate) const DEFAULT_MAX_FUNDED_PER_REGISTRY: usize = 4;
+const MAX_FUNDED_PER_REGISTRY_LIMIT: usize = 1024;
+
+static FUNDED_IN_FLIGHT: Mutex<Option<std::collections::HashMap<String, usize>>> = Mutex::new(None);
+
+fn parse_funded_cap(raw: Option<&str>) -> Result<usize, ApiError> {
+    match raw.map(str::trim).filter(|s| !s.is_empty()) {
+        None => Ok(DEFAULT_MAX_FUNDED_PER_REGISTRY),
+        Some(text) => text
+            .parse::<usize>()
+            .ok()
+            .filter(|&n| n <= MAX_FUNDED_PER_REGISTRY_LIMIT)
+            .ok_or_else(|| {
+                ApiError::new(
+                    ErrorKind::Permanent,
+                    format!(
+                        "{MAX_FUNDED_PER_REGISTRY_ENV} must be an integer in \
+                         0..={MAX_FUNDED_PER_REGISTRY_LIMIT} (got '{text}')"
+                    ),
+                )
+            }),
+    }
+}
+
+#[derive(Debug)]
+struct FundedClaim(String);
+
+impl FundedClaim {
+    fn take(
+        registry: &str,
+        live_count: usize,
+        raw_env: Option<&str>,
+    ) -> Result<Self, ApiError> {
+        let cap = parse_funded_cap(raw_env)?;
+        let mut map = lock(&FUNDED_IN_FLIGHT);
+        let map = map.get_or_insert_with(std::collections::HashMap::new);
+        let in_flight = *map.get(registry).unwrap_or(&0);
+        if live_count.saturating_add(in_flight) >= cap {
+            return Err(ApiError::new(
+                ErrorKind::Permanent,
+                format!(
+                    "funded_membership_cap_reached: registry {registry} already has \
+                     {live_count} live membership(s) ({in_flight} in flight; limit {cap}, \
+                     set {MAX_FUNDED_PER_REGISTRY_ENV} to adjust)"
+                ),
+            ));
+        }
+        *map.entry(registry.to_string()).or_insert(0) += 1;
+        Ok(Self(registry.to_string()))
+    }
+}
+
+impl Drop for FundedClaim {
+    fn drop(&mut self) {
+        if let Some(map) = lock(&FUNDED_IN_FLIGHT).as_mut() {
+            if let Some(n) = map.get_mut(&self.0) {
+                *n = n.saturating_sub(1);
+                if *n == 0 {
+                    map.remove(&self.0);
+                }
+            }
+        }
+    }
+}
+
 pub(crate) struct RegisterClaim((String, String));
 
 impl RegisterClaim {
@@ -485,6 +551,21 @@ pub(crate) fn register_scoped(
         ));
     }
 
+    let _funded_claim = if delegated.is_none() {
+        let live_count = records
+            .iter()
+            .filter(|r| !r.quarantined && r.cache.state.is_live())
+            .count();
+        let env_cap = std::env::var(MAX_FUNDED_PER_REGISTRY_ENV).ok();
+        Some(FundedClaim::take(
+            &registry.canonical,
+            live_count,
+            env_cap.as_deref(),
+        )?)
+    } else {
+        None
+    };
+
     match backend.registry.get_registry_bounds(registry) {
         Ok(bounds) => {
             let max = bounds.get("max_rate_limit").and_then(|x| x.as_u64());
@@ -500,6 +581,7 @@ pub(crate) fn register_scoped(
                 ));
             }
         }
+        Err(e) if !is_retryable_submit_error(&e) => return Err(e),
         Err(e) => eprintln!("register: bounds pre-check skipped: {}", e.message),
     }
 
@@ -1488,5 +1570,168 @@ mod tests {
                 "{permanent_err}"
             );
         }
+    }
+
+    #[test]
+    fn register_scoped_fails_closed_on_unknown_registry_bounds_without_inserting() {
+        use crate::provider::fake::{FakePayer, FakeTree};
+        use crate::provider::{Backend, ProviderMembership, RegisterCallback, Registry};
+
+        struct UnknownBoundsRegistry;
+
+        impl Registry for UnknownBoundsRegistry {
+            fn get_membership(
+                &self,
+                _: &registry_id::CanonicalRegistryId,
+                _: &str,
+            ) -> Result<Option<ProviderMembership>, ApiError> {
+                unreachable!("get_membership should not be called")
+            }
+
+            fn register_async(
+                &self,
+                _: &registry_id::CanonicalRegistryId,
+                _: &str,
+                _: u64,
+                _: RegisterCallback,
+            ) -> Result<(), ApiError> {
+                panic!("register_async must not be called when get_registry_bounds fails closed")
+            }
+
+            fn get_registry_bounds(
+                &self,
+                registry: &registry_id::CanonicalRegistryId,
+            ) -> Result<serde_json::Value, ApiError> {
+                Err(ApiError::new(
+                    ErrorKind::UnknownRegistry,
+                    format!("{}: unknown network", registry.canonical),
+                ))
+            }
+
+            fn check_registry(
+                &self,
+                _: &registry_id::CanonicalRegistryId,
+            ) -> Result<serde_json::Value, ApiError> {
+                unreachable!("check_registry should not be called")
+            }
+        }
+
+        let _serial = crate::lock(&TEST_GLOBAL_LOCK);
+        let dir = std::env::temp_dir().join(format!(
+            "rln-bounds-unknown-reg-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (imp, store) = imp_with_store(dir.clone());
+        assert!(imp
+            .unlock_keystore("pw".into())
+            .contains(r#""unlocked":true"#));
+
+        crate::test_support::install_backend(Backend {
+            tree: Box::leak(Box::new(FakeTree::default())),
+            registry: Box::leak(Box::new(UnknownBoundsRegistry)),
+            payer: Box::leak(Box::new(FakePayer::default())),
+        });
+
+        let registry = "fakens:local:unknown-reg";
+        let parsed = registry_id::parse(registry).unwrap();
+        let err = register_scoped(Ok(Arc::clone(&store)), &parsed, &"ef".repeat(32), 100, None)
+            .unwrap_err();
+        *crate::lock(&crate::test_support::INSTALLED_BACKEND) = None;
+
+        assert_eq!(err.kind, ErrorKind::UnknownRegistry);
+        assert!(
+            err.message.contains("unknown network"),
+            "got: {}",
+            err.message
+        );
+        assert!(
+            store.records_for(&parsed.canonical).is_empty(),
+            "fail-closed UnknownRegistry must not mint or insert a credential"
+        );
+
+        sealed_store::store::publish(None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn funded_cap_parser_validates_bounds_and_fails_closed() {
+        assert_eq!(parse_funded_cap(None).unwrap(), DEFAULT_MAX_FUNDED_PER_REGISTRY);
+        assert_eq!(parse_funded_cap(Some("")).unwrap(), DEFAULT_MAX_FUNDED_PER_REGISTRY);
+        assert_eq!(parse_funded_cap(Some("  ")).unwrap(), DEFAULT_MAX_FUNDED_PER_REGISTRY);
+        assert_eq!(parse_funded_cap(Some("0")).unwrap(), 0);
+        assert_eq!(parse_funded_cap(Some("12")).unwrap(), 12);
+        assert_eq!(
+            parse_funded_cap(Some("1024")).unwrap(),
+            MAX_FUNDED_PER_REGISTRY_LIMIT
+        );
+        for bad in ["-1", "abc", "1025", "999999"] {
+            let err = parse_funded_cap(Some(bad)).unwrap_err();
+            assert_eq!(err.kind, ErrorKind::Permanent, "{bad}: {}", err.message);
+        }
+    }
+
+    #[test]
+    fn funded_registration_stops_at_live_cap_without_minting_or_spending() {
+        let _serial = crate::lock(&TEST_GLOBAL_LOCK);
+        let dir =
+            std::env::temp_dir().join(format!("rln-funded-cap-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (_imp, store) = imp_with_store(dir.clone());
+        store.unlock("pw").unwrap();
+
+        let registry_str = format!("logos:local:{}", "88".repeat(32));
+        let registry = registry_id::parse(&registry_str).unwrap();
+
+        // Seed DEFAULT_MAX_FUNDED_PER_REGISTRY live memberships on distinct scopes.
+        for i in 0..DEFAULT_MAX_FUNDED_PER_REGISTRY {
+            let byte = format!("{:02x}", 0x10 + i);
+            let scope = byte.repeat(32);
+            seed_membership(
+                &store,
+                &format!("cap{i}"),
+                &registry_str,
+                &byte.repeat(32),
+                &scope,
+                &format!("{:02x}", 0xa0 + i).repeat(32),
+                MembershipState::Active,
+                i as u64,
+                100,
+            );
+        }
+        let before_count = records_for_registry(&store, &registry).len();
+
+        // A funded registration on a fresh rln_identifier must be refused before
+        // minting a credential or touching the registry backend.
+        let fresh_scope = "ff".repeat(32);
+        let err = register_scoped(Ok(Arc::clone(&store)), &registry, &fresh_scope, 100, None)
+            .unwrap_err();
+        assert_eq!(err.kind, ErrorKind::Permanent, "got: {}", err.message);
+        assert!(
+            err.message.contains("funded_membership_cap_reached"),
+            "got: {}",
+            err.message
+        );
+        assert_eq!(
+            records_for_registry(&store, &registry).len(),
+            before_count,
+            "refused funded registration must not mint or store a new credential"
+        );
+
+        // Concurrent in-flight funded claim counts toward the cap and releases on drop.
+        {
+            let _c1 = FundedClaim::take(&registry_str, 0, Some("1")).unwrap();
+            let err = FundedClaim::take(&registry_str, 0, Some("1")).unwrap_err();
+            assert_eq!(err.kind, ErrorKind::Permanent);
+            assert!(err.message.contains("funded_membership_cap_reached"));
+        }
+        let _c2 = FundedClaim::take(&registry_str, 0, Some("1")).unwrap();
+
+        // Zero cap disallows funded registrations immediately.
+        let err = FundedClaim::take(&registry_str, 0, Some("0")).unwrap_err();
+        assert_eq!(err.kind, ErrorKind::Permanent);
+
+        sealed_store::store::publish(None);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
