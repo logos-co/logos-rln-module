@@ -708,7 +708,7 @@ mod tests {
     #[test]
     fn remember_requires_unlock_then_persists_and_overwrites() {
         let _serial = crate::util::lock(&crate::test_support::TEST_GLOBAL_LOCK);
-        let fixture = setup("remember");
+        let mut fixture = setup("remember");
 
         let err = remember_impl().unwrap_err();
         assert_kind(&err, "locked");
@@ -723,6 +723,10 @@ mod tests {
             registry_id::bytes_to_hex("pw-one".as_bytes())
         );
 
+        fixture.store.close();
+        sealed::publish(None);
+        let _ = std::fs::remove_dir_all(&fixture.dir);
+        fixture.store = crate::test_support::publish_test_store(fixture.dir.clone());
         fixture.store.unlock("pw-two").unwrap();
         remember_impl().unwrap();
         assert_eq!(
