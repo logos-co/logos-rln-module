@@ -413,6 +413,20 @@ module rln_module {
   ; be tested before committing to it).
   method get_epoch_quota(registry_id: tstr, rln_identifier_hex: tstr, timestamp: tstr) -> result
 
+  ; Release an unused message_id reserved by generate_proof /
+  ; generate_proof_prehashed (for example, a cancelled send, failed first
+  ; dial, or discarded precomputed cover packet) so the next proof in the
+  ; same epoch can reuse it. Only the current epoch is accepted; the id must
+  ; have been allocated for this scope/epoch and not already released.
+  ; Reclaimed ids live in memory only, so a crash or restart still keeps the
+  ; persisted high-water mark and never reissues a previously handed-out id.
+  ; Reply: {"released":true,"epoch_index":N,"message_id":N,
+  ; "membership_hash":str,"remaining":N}. Errors: not_ready (before start),
+  ; invalid_argument (wrong/stale epoch, negative args, unallocated id, or
+  ; already released), unknown_membership, ambiguous_selection, permanent
+  ; (below prune_floor or epoch_size_sec mismatch).
+  method release_message_id(registry_id: tstr, rln_identifier_hex: tstr, epoch: int, message_id: int) -> result
+
   ; Registry parameters read (spec's optional extension): the
   ; registry-declared parameters that bound registration, plus the module's
   ; configured epoch window — {"epoch_size_sec","max_epoch_gap","max_rate_limit",

@@ -5,6 +5,8 @@ pub(crate) struct EpochAllocation {
     pub(crate) rln_identifier: String,
     pub(crate) epoch: u64,
     pub(crate) used: u64,
+    #[serde(skip)]
+    pub(crate) freed: Vec<u64>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Default, PartialEq)]
@@ -29,6 +31,13 @@ fn is_zero(n: &u64) -> bool {
 pub(crate) enum AllocError {
     BudgetExhausted,
     EpochBelowFloor,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum ReleaseError {
+    EpochBelowFloor,
+    NotAllocated,
+    AlreadyReleased,
 }
 
 pub(crate) fn current_epoch(now_unix: u64, epoch_size_sec: u64) -> u64 {
@@ -61,12 +70,16 @@ pub(crate) fn reserve_slot(
         .iter_mut()
         .find(|a| a.rln_identifier == rln_identifier_hex && a.epoch == epoch)
     {
-        if row.used >= rate_limit {
-            return Err(AllocError::BudgetExhausted);
+        if let Some(pos) = row.freed.iter().position(|&id| id < rate_limit) {
+            row.freed.remove(pos)
+        } else {
+            if row.used >= rate_limit {
+                return Err(AllocError::BudgetExhausted);
+            }
+            let slot = row.used;
+            row.used += 1;
+            slot
         }
-        let slot = row.used;
-        row.used += 1;
-        slot
     } else {
         if rate_limit == 0 {
             return Err(AllocError::BudgetExhausted);
@@ -75,6 +88,7 @@ pub(crate) fn reserve_slot(
             rln_identifier: rln_identifier_hex.to_string(),
             epoch,
             used: 1,
+            freed: Vec::new(),
         });
         0
     };
@@ -83,18 +97,48 @@ pub(crate) fn reserve_slot(
     Ok(slot)
 }
 
+pub(crate) fn release_slot(
+    alloc: &mut AllocationState,
+    rln_identifier_hex: &str,
+    epoch: u64,
+    message_id: u64,
+) -> Result<(), ReleaseError> {
+    if epoch < alloc.prune_floor {
+        return Err(ReleaseError::EpochBelowFloor);
+    }
+    let Some(row) = alloc
+        .allocations
+        .iter_mut()
+        .find(|a| a.rln_identifier == rln_identifier_hex && a.epoch == epoch)
+    else {
+        return Err(ReleaseError::NotAllocated);
+    };
+    if message_id >= row.used {
+        return Err(ReleaseError::NotAllocated);
+    }
+    if row.freed.contains(&message_id) {
+        return Err(ReleaseError::AlreadyReleased);
+    }
+    row.freed.push(message_id);
+    row.freed.sort_unstable();
+    Ok(())
+}
+
 pub(crate) fn remaining(
     allocations: &[EpochAllocation],
     rln_identifier_hex: &str,
     epoch: u64,
     rate_limit: u64,
 ) -> u64 {
-    let used = allocations
+    let Some(row) = allocations
         .iter()
         .find(|a| a.rln_identifier == rln_identifier_hex && a.epoch == epoch)
-        .map(|a| a.used)
-        .unwrap_or(0);
-    rate_limit.saturating_sub(used)
+    else {
+        return rate_limit;
+    };
+    let freed_in_bounds = row.freed.iter().filter(|&&id| id < rate_limit).count() as u64;
+    let effective_used = row.used.min(rate_limit).saturating_sub(freed_in_bounds);
+    rate_limit.saturating_sub(effective_used)
 }
 
 #[cfg(test)]
@@ -274,5 +318,80 @@ mod tests {
     fn remaining_before_any_allocation_is_full() {
         let allocs = Vec::new();
         assert_eq!(remaining(&allocs, APP_A, 1, 100), 100);
+    }
+
+    #[test]
+    fn release_slot_allows_reuse_and_updates_remaining() {
+        let mut alloc = AllocationState::default();
+        assert_eq!(reserve_slot(&mut alloc, APP_A, 5, 4, 3), Ok(0));
+        assert_eq!(reserve_slot(&mut alloc, APP_A, 5, 4, 3), Ok(1));
+        assert_eq!(reserve_slot(&mut alloc, APP_A, 5, 4, 3), Ok(2));
+        assert_eq!(remaining(&alloc.allocations, APP_A, 5, 3), 0);
+        assert_eq!(
+            reserve_slot(&mut alloc, APP_A, 5, 4, 3),
+            Err(AllocError::BudgetExhausted)
+        );
+
+        assert_eq!(release_slot(&mut alloc, APP_A, 5, 2), Ok(()));
+        assert_eq!(release_slot(&mut alloc, APP_A, 5, 0), Ok(()));
+        assert_eq!(remaining(&alloc.allocations, APP_A, 5, 3), 2);
+
+        // Lowest freed id is reused first.
+        assert_eq!(reserve_slot(&mut alloc, APP_A, 5, 4, 3), Ok(0));
+        assert_eq!(remaining(&alloc.allocations, APP_A, 5, 3), 1);
+        assert_eq!(reserve_slot(&mut alloc, APP_A, 5, 4, 3), Ok(2));
+        assert_eq!(remaining(&alloc.allocations, APP_A, 5, 3), 0);
+        assert_eq!(
+            reserve_slot(&mut alloc, APP_A, 5, 4, 3),
+            Err(AllocError::BudgetExhausted)
+        );
+    }
+
+    #[test]
+    fn release_slot_refuses_double_release_unallocated_and_below_floor() {
+        let mut alloc = AllocationState::default();
+        assert_eq!(
+            release_slot(&mut alloc, APP_A, 10, 0),
+            Err(ReleaseError::NotAllocated)
+        );
+        assert_eq!(reserve_slot(&mut alloc, APP_A, 10, 9, 5), Ok(0));
+        assert_eq!(
+            release_slot(&mut alloc, APP_A, 10, 1),
+            Err(ReleaseError::NotAllocated)
+        );
+        assert_eq!(
+            release_slot(&mut alloc, APP_B, 10, 0),
+            Err(ReleaseError::NotAllocated)
+        );
+        assert_eq!(release_slot(&mut alloc, APP_A, 10, 0), Ok(()));
+        assert_eq!(
+            release_slot(&mut alloc, APP_A, 10, 0),
+            Err(ReleaseError::AlreadyReleased)
+        );
+
+        // Advancing prune_floor past epoch 10 refuses releasing epoch 10.
+        assert_eq!(reserve_slot(&mut alloc, APP_A, 12, 11, 5), Ok(0));
+        assert_eq!(
+            release_slot(&mut alloc, APP_A, 10, 0),
+            Err(ReleaseError::EpochBelowFloor)
+        );
+    }
+
+    #[test]
+    fn freed_slots_are_not_serialized_so_restart_never_reissues() {
+        let mut alloc = AllocationState::default();
+        assert_eq!(reserve_slot(&mut alloc, APP_A, 7, 6, 5), Ok(0));
+        assert_eq!(reserve_slot(&mut alloc, APP_A, 7, 6, 5), Ok(1));
+        assert_eq!(release_slot(&mut alloc, APP_A, 7, 0), Ok(()));
+        assert_eq!(remaining(&alloc.allocations, APP_A, 7, 5), 4);
+
+        let wire = serde_json::to_string(&alloc).unwrap();
+        assert!(
+            !wire.contains("freed"),
+            "freed ids stay in memory so rln_allocations.json v1 format is unchanged: {wire}"
+        );
+        let mut reloaded: AllocationState = serde_json::from_str(&wire).unwrap();
+        assert_eq!(remaining(&reloaded.allocations, APP_A, 7, 5), 3);
+        assert_eq!(reserve_slot(&mut reloaded, APP_A, 7, 6, 5), Ok(2));
     }
 }

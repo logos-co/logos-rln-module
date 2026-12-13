@@ -9,7 +9,10 @@ use crate::error::{ApiError, ErrorKind};
 use crate::lifecycle::{
     CacheFile, CacheFileRef, CacheState, MembershipRecord, MembershipState, StoredCredential,
 };
-use crate::rate_limit::{remaining, reserve_slot, AllocError, AllocationState, EpochAllocation};
+use crate::rate_limit::{
+    release_slot, remaining, reserve_slot, AllocError, AllocationState, EpochAllocation,
+    ReleaseError,
+};
 use crate::registry_id;
 use crate::registry_id::{bytes_to_hex, hex_to_vec};
 use crate::sealed_store::crypto::{self, KdfParams, MasterKey, SubKeys};
@@ -702,6 +705,16 @@ impl Store {
                  register a fresh membership",
             ));
         }
+        let before_persisted = (
+            alloc.prune_floor,
+            alloc.epoch_size_sec,
+            alloc.allocations.len(),
+            alloc
+                .allocations
+                .iter()
+                .find(|a| a.rln_identifier == rln_identifier_hex && a.epoch == epoch)
+                .map(|a| a.used),
+        );
         let slot = reserve_slot(alloc, rln_identifier_hex, epoch, retain_floor, rate_limit)
             .map_err(|e| match e {
                 AllocError::BudgetExhausted => ApiError::new(
@@ -711,10 +724,71 @@ impl Store {
                 AllocError::EpochBelowFloor => floor_refusal(),
             })?;
         alloc.epoch_size_sec = epoch_size_sec;
-        let written = write_allocations(&self.dir, inner);
-        self.swap_snapshot(inner);
-        written?;
+        let after_persisted = (
+            alloc.prune_floor,
+            alloc.epoch_size_sec,
+            alloc.allocations.len(),
+            alloc
+                .allocations
+                .iter()
+                .find(|a| a.rln_identifier == rln_identifier_hex && a.epoch == epoch)
+                .map(|a| a.used),
+        );
+        if after_persisted != before_persisted {
+            let written = write_allocations(&self.dir, inner);
+            self.swap_snapshot(inner);
+            written?;
+        }
         Ok(slot)
+    }
+
+    pub fn release_message_id(
+        &self,
+        hash: &str,
+        rln_identifier_hex: &str,
+        epoch: u64,
+        message_id: u64,
+        rate_limit: u64,
+        epoch_size_sec: u64,
+    ) -> Result<u64, ApiError> {
+        let mut guard = crate::util::lock(&self.write);
+        let inner = &mut *guard;
+        if !inner
+            .sealed
+            .as_ref()
+            .is_some_and(|f| f.credentials.contains_key(hash))
+        {
+            return Err(ApiError::new(
+                ErrorKind::UnknownMembership,
+                "no such membership_hash",
+            ));
+        }
+        let quarantined =
+            inner.census_quarantined.contains(hash) || inner.keyed_quarantined.contains(hash);
+        reservation_guards(quarantined, inner.sections.get(hash), epoch_size_sec)?;
+        let Some(alloc) = inner.sections.get_mut(hash) else {
+            return Err(ApiError::new(
+                ErrorKind::UnknownMembership,
+                "no such membership_hash",
+            ));
+        };
+        release_slot(alloc, rln_identifier_hex, epoch, message_id).map_err(|e| match e {
+            ReleaseError::EpochBelowFloor => floor_refusal(),
+            ReleaseError::NotAllocated => ApiError::new(
+                ErrorKind::InvalidArgument,
+                "message_id was not allocated for this scope and epoch",
+            ),
+            ReleaseError::AlreadyReleased => ApiError::new(
+                ErrorKind::InvalidArgument,
+                "message_id was already released",
+            ),
+        })?;
+        Ok(remaining(
+            &alloc.allocations,
+            rln_identifier_hex,
+            epoch,
+            rate_limit,
+        ))
     }
 
     pub fn remaining_budget(
@@ -1094,6 +1168,7 @@ fn load_allocations(
                             rln_identifier: r.rln_identifier.clone(),
                             epoch: r.epoch,
                             used: r.used,
+                            freed: Vec::new(),
                         })
                         .collect(),
                     epoch_size_sec: section.epoch_size_sec,
