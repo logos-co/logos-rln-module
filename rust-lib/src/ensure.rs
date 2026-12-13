@@ -102,20 +102,18 @@ fn fee_reserve(quote: Result<serde_json::Value, ApiError>) -> (u128, ReserveBasi
     computed.unwrap_or((FALLBACK_FEE_RESERVE, ReserveBasis::Fallback))
 }
 
-enum Delegated {
-    Granted,
+enum DelegatedSubmit {
+    Submitted { hash: String, who: String },
     Locked(String),
     Refused(FallbackCode, String),
     Missed(FallbackCode, String),
-    Superseded,
 }
 
-fn delegate_one(
+fn submit_delegated(
     registry: &registry_id::CanonicalRegistryId,
     rate_limit: u64,
     allocator: &DelegatedOptions,
-    mine: u64,
-) -> Delegated {
+) -> DelegatedSubmit {
     let who = allocator_who(registry, allocator);
     record(
         &registry.canonical,
@@ -127,7 +125,7 @@ fn delegate_one(
         match register_scoped(store, registry, REGISTRY_WIDE, rate_limit, Some(allocator)) {
             Ok(v) => v,
             Err(e) if e.kind == ErrorKind::Locked => {
-                return Delegated::Locked(format!("{who}: {}", e.message))
+                return DelegatedSubmit::Locked(format!("{who}: {}", e.message))
             }
             Err(e)
                 if matches!(
@@ -135,13 +133,13 @@ fn delegate_one(
                     ErrorKind::Transient | ErrorKind::NotReady | ErrorKind::ProviderFailure
                 ) =>
             {
-                return Delegated::Missed(
+                return DelegatedSubmit::Missed(
                     FallbackCode::Timeout,
                     format!("{who}: {}", e.message),
                 )
             }
             Err(e) => {
-                return Delegated::Refused(
+                return DelegatedSubmit::Refused(
                     FallbackCode::Refused,
                     format!("{who}: {}", e.message),
                 )
@@ -154,79 +152,7 @@ fn delegate_one(
         Some(serde_json::Value::String(h)) => h,
         _ => String::new(),
     };
-    let started = Instant::now();
-    let mut attribution_wait = Duration::ZERO;
-    loop {
-        if superseded(mine) {
-            return Delegated::Superseded;
-        }
-        let record_now = crate::sealed_store::store::current().and_then(|s| {
-            s.membership(&hash)
-                .filter(|r| r.identity.registry_id == registry.canonical)
-        });
-        match record_now {
-            Some(r) if r.cache.state.is_usable() => {
-                let by = match granted_by(&hash) {
-                    Some(peer) => format!("allocator {peer}"),
-                    None if attribution_wait < ATTRIBUTION_HOLD => {
-                        attribution_wait += TICK;
-                        std::thread::sleep(TICK);
-                        continue;
-                    }
-                    None => "an allocator".to_string(),
-                };
-                record(
-                    &registry.canonical,
-                    Step::Done,
-                    format!(
-                        "granted by {by} at leaf {}",
-                        r.cache.leaf_index.unwrap_or(0)
-                    ),
-                );
-                eprintln!(
-                    "provision {}: {by} registered a registry-wide membership at rate {rate_limit}",
-                    registry.canonical
-                );
-                return Delegated::Granted;
-            }
-            Some(r) if r.cache.state == MembershipState::Pending => {}
-            Some(r) => {
-                let note = take_allocation_outcome(&hash);
-                let window_elapsed = r.cache.failed_reason.as_deref() == Some(WINDOW_ELAPSED);
-                let why = match (&note, r.cache.failed_reason.as_deref()) {
-                    (Some(n), Some(WINDOW_ELAPSED)) if n.detail.is_some() => format!(
-                        "{who}: {} (confirmation window {}s elapsed)",
-                        n.detail.as_deref().unwrap_or(WINDOW_ELAPSED),
-                        crate::lifecycle::CONFIRMATION_WINDOW_SECS
-                    ),
-                    (_, Some(WINDOW_ELAPSED)) => format!(
-                        "{who}: confirmation window elapsed ({}s limit)",
-                        crate::provider::ALLOCATION_REQUEST_TIMEOUT.as_secs()
-                            + crate::lifecycle::CONFIRMATION_WINDOW_SECS
-                    ),
-                    (_, Some(why)) => format!("{who}: {why}"),
-                    (_, None) => format!("{who}: record went {:?}", r.cache.state),
-                };
-                return match note {
-                    Some(n) if n.retryable => Delegated::Missed(n.code, why),
-                    Some(n) => Delegated::Refused(n.code, why),
-                    None if window_elapsed => Delegated::Missed(FallbackCode::Timeout, why),
-                    None => Delegated::Refused(FallbackCode::Refused, why),
-                };
-            }
-            None => {}
-        }
-        if started.elapsed() >= DELEGATE_HOLD {
-            return Delegated::Missed(
-                FallbackCode::Timeout,
-                format!(
-                    "{who}: no answer within {}s (DELEGATE_HOLD limit)",
-                    DELEGATE_HOLD.as_secs()
-                ),
-            );
-        }
-        std::thread::sleep(TICK);
-    }
+    DelegatedSubmit::Submitted { hash, who }
 }
 
 fn allocator_who(
@@ -287,17 +213,437 @@ pub(crate) fn run_alongside(registry: String, rate_limit: u64, ticket: u64) {
     )
 }
 
-struct FundingCandidate {
-    registry: registry_id::CanonicalRegistryId,
-    rate_limit: u64,
+fn bounds_retry_backoff(attempt: u32) -> Duration {
+    match attempt {
+        0 => Duration::ZERO,
+        1 => Duration::from_secs(1),
+        2 => Duration::from_secs(2),
+        3 => Duration::from_secs(4),
+        4 => Duration::from_secs(8),
+        5 => Duration::from_secs(15),
+        _ => Duration::from_secs(30),
+    }
+}
+
+struct AwaitingFundingState {
     retry: Option<DelegatedOptions>,
     entered: Instant,
     asked_while_waiting: Option<Instant>,
-    _active: ActivePass,
+    backend: Option<crate::provider::Backend>,
+    price: Option<u128>,
+    bounds_attempts: u32,
+    next_bounds_retry: Instant,
+    announced: Option<(u128, u128)>,
+    logged_wallet_wait: bool,
+    logged_initial_funding: bool,
+}
+
+impl AwaitingFundingState {
+    fn new(retry: Option<DelegatedOptions>, entered: Instant) -> Self {
+        Self {
+            retry,
+            entered,
+            asked_while_waiting: None,
+            backend: None,
+            price: None,
+            bounds_attempts: 0,
+            next_bounds_retry: Instant::now(),
+            announced: None,
+            logged_wallet_wait: false,
+            logged_initial_funding: false,
+        }
+    }
+}
+
+struct DelegatedPending {
+    hash: String,
+    allocator: DelegatedOptions,
+    who: String,
+    started: Instant,
+    attribution_started: Option<Instant>,
+    from_retry: bool,
+}
+
+enum PendingConfirm {
+    Delegated(Box<DelegatedPending>),
+    Funded { started: Instant },
+}
+
+enum MachineState {
+    Discovering { allocator: Option<DelegatedOptions> },
+    Allocating { allocator: DelegatedOptions },
+    PendingConfirmation(PendingConfirm),
+    AwaitingFunding(Box<AwaitingFundingState>),
+    Active,
+    Terminal,
+}
+
+struct RegistryMachine {
+    registry: registry_id::CanonicalRegistryId,
+    rate_limit: u64,
+    state: MachineState,
+    active: Option<ActivePass>,
+}
+
+impl RegistryMachine {
+    fn new(
+        registry: registry_id::CanonicalRegistryId,
+        rate_limit: u64,
+        allocator: Option<DelegatedOptions>,
+        mine: u64,
+    ) -> Self {
+        let active = ActivePass::enter_with(&registry.canonical, mine);
+        Self {
+            registry,
+            rate_limit,
+            state: MachineState::Discovering { allocator },
+            active: Some(active),
+        }
+    }
+
+    fn is_done(&self) -> bool {
+        matches!(self.state, MachineState::Active | MachineState::Terminal)
+    }
+
+    fn finish(&mut self, state: MachineState) {
+        self.state = state;
+        self.active = None;
+    }
+
+    fn step_discovering(&mut self, mine: u64) {
+        let MachineState::Discovering { allocator } =
+            std::mem::replace(&mut self.state, MachineState::Terminal)
+        else {
+            return;
+        };
+        let entered = Instant::now();
+        clear_fallback(&self.registry.canonical);
+        match settle_live(&self.registry, mine) {
+            Live::Usable => {
+                record(
+                    &self.registry.canonical,
+                    Step::Done,
+                    "membership already present",
+                );
+                self.finish(MachineState::Active);
+                return;
+            }
+            Live::StillPending => {
+                record(&self.registry.canonical, Step::Done, "membership pending");
+                self.state = MachineState::PendingConfirmation(PendingConfirm::Funded {
+                    started: Instant::now(),
+                });
+                return;
+            }
+            Live::Superseded => {
+                self.finish(MachineState::Terminal);
+                return;
+            }
+            Live::Failed(why) => {
+                eprintln!(
+                    "provision {}: earlier registration failed ({why}); provisioning anew",
+                    self.registry.canonical
+                );
+                let code = if why == WINDOW_ELAPSED {
+                    FallbackCode::Timeout
+                } else {
+                    FallbackCode::Refused
+                };
+                set_fallback(&self.registry.canonical, code, why);
+            }
+            Live::None => {}
+        }
+        if let Some(s) = crate::sealed_store::store::current() {
+            let records = records_for_registry(&s, &self.registry);
+            if let Some(r) = records.iter().find(|r| r.quarantined) {
+                record(
+                    &self.registry.canonical,
+                    Step::Refused,
+                    format!(
+                        "membership {} is quarantined (local metadata failed its MAC); \
+                         not registering a replacement — inspect with get_memberships, \
+                         then register_membership deliberately",
+                        r.hash
+                    ),
+                );
+                self.finish(MachineState::Terminal);
+                return;
+            }
+        }
+
+        let Some(a) = allocator else {
+            self.state =
+                MachineState::AwaitingFunding(Box::new(AwaitingFundingState::new(None, entered)));
+            return;
+        };
+        if !a.probe_first {
+            self.state = MachineState::Allocating { allocator: a };
+            return;
+        }
+        let who = allocator_who(&self.registry, &a);
+        record(
+            &self.registry.canonical,
+            Step::Delegating,
+            format!("looking for {who}"),
+        );
+        let mut retry = None;
+        let (code, why) = match first_look(&self.registry, &a) {
+            FirstLook::Listed => {
+                self.state = MachineState::Allocating { allocator: a };
+                return;
+            }
+            FirstLook::Miss(why) => {
+                retry = Some(a);
+                (FallbackCode::NotFound, why)
+            }
+            FirstLook::Gone(why) => (FallbackCode::Unavailable, why),
+        };
+        eprintln!(
+            "provision {}: {who}: {why}; falling back to a funded registration",
+            self.registry.canonical
+        );
+        set_fallback(&self.registry.canonical, code, format!("{who}: {why}"));
+        self.state =
+            MachineState::AwaitingFunding(Box::new(AwaitingFundingState::new(retry, entered)));
+    }
+
+    fn step_allocating(&mut self) {
+        let MachineState::Allocating { allocator } =
+            std::mem::replace(&mut self.state, MachineState::Terminal)
+        else {
+            return;
+        };
+        let entered = Instant::now();
+        match submit_delegated(&self.registry, self.rate_limit, &allocator) {
+            DelegatedSubmit::Submitted { hash, who } => {
+                self.state = MachineState::PendingConfirmation(PendingConfirm::Delegated(
+                    Box::new(DelegatedPending {
+                        hash,
+                        allocator,
+                        who,
+                        started: Instant::now(),
+                        attribution_started: None,
+                        from_retry: false,
+                    }),
+                ));
+                // Fast path: if the allocator already settled synchronously, promote immediately.
+                self.step_pending_confirmation();
+            }
+            DelegatedSubmit::Locked(why) => {
+                record(
+                    &self.registry.canonical,
+                    Step::AwaitingFunding,
+                    "keystore locked",
+                );
+                eprintln!(
+                    "provision {}: {why} — unlock the keystore and restart (or ensure_membership) to provision",
+                    self.registry.canonical
+                );
+                self.finish(MachineState::Terminal);
+            }
+            DelegatedSubmit::Refused(code, why) => {
+                eprintln!(
+                    "provision {}: {why}; falling back to a funded registration",
+                    self.registry.canonical
+                );
+                set_fallback(&self.registry.canonical, code, why);
+                self.state = MachineState::AwaitingFunding(Box::new(AwaitingFundingState::new(
+                    None, entered,
+                )));
+            }
+            DelegatedSubmit::Missed(code, why) => {
+                eprintln!(
+                    "provision {}: {why}; falling back to a funded registration",
+                    self.registry.canonical
+                );
+                let retry = if allocator.discover {
+                    Some(allocator)
+                } else {
+                    None
+                };
+                set_fallback(&self.registry.canonical, code, why);
+                self.state = MachineState::AwaitingFunding(Box::new(AwaitingFundingState::new(
+                    retry, entered,
+                )));
+            }
+        }
+    }
+
+    fn step_pending_confirmation(&mut self) -> bool {
+        let MachineState::PendingConfirmation(pending) = &mut self.state else {
+            return false;
+        };
+        match pending {
+            PendingConfirm::Funded { started } => {
+                if !pending_membership_present(&self.registry)
+                    || started.elapsed() >= CONFIRM_HOLD
+                {
+                    self.finish(MachineState::Active);
+                    return true;
+                }
+                false
+            }
+            PendingConfirm::Delegated(d) => {
+                let DelegatedPending {
+                    hash,
+                    allocator,
+                    who,
+                    started,
+                    attribution_started,
+                    from_retry,
+                } = d.as_mut();
+                let record_now = crate::sealed_store::store::current().and_then(|s| {
+                    s.membership(hash)
+                        .filter(|r| r.identity.registry_id == self.registry.canonical)
+                });
+                match record_now {
+                    Some(r) if r.cache.state.is_usable() => {
+                        let by = match granted_by(hash) {
+                            Some(peer) => format!("allocator {peer}"),
+                            None => {
+                                let waited = attribution_started
+                                    .get_or_insert_with(Instant::now)
+                                    .elapsed();
+                                if waited < ATTRIBUTION_HOLD {
+                                    return false;
+                                }
+                                "an allocator".to_string()
+                            }
+                        };
+                        clear_fallback(&self.registry.canonical);
+                        record(
+                            &self.registry.canonical,
+                            Step::Done,
+                            format!(
+                                "granted by {by} at leaf {}",
+                                r.cache.leaf_index.unwrap_or(0)
+                            ),
+                        );
+                        eprintln!(
+                            "provision {}: {by} registered a registry-wide membership at rate {}",
+                            self.registry.canonical, self.rate_limit
+                        );
+                        self.finish(MachineState::Active);
+                        true
+                    }
+                    Some(r) if r.cache.state == MembershipState::Pending => {
+                        if started.elapsed() < DELEGATE_HOLD {
+                            return false;
+                        }
+                        let why = format!(
+                            "{who}: no answer within {}s (DELEGATE_HOLD limit)",
+                            DELEGATE_HOLD.as_secs()
+                        );
+                        let retry = if allocator.discover {
+                            Some(allocator.clone())
+                        } else {
+                            None
+                        };
+                        let from_retry = *from_retry;
+                        self.fallback_from_delegated(
+                            FallbackCode::Timeout,
+                            why,
+                            retry,
+                            from_retry,
+                        );
+                        true
+                    }
+                    Some(r) => {
+                        let note = take_allocation_outcome(hash);
+                        let window_elapsed =
+                            r.cache.failed_reason.as_deref() == Some(WINDOW_ELAPSED);
+                        let why = match (&note, r.cache.failed_reason.as_deref()) {
+                            (Some(n), Some(WINDOW_ELAPSED)) if n.detail.is_some() => format!(
+                                "{who}: {} (confirmation window {}s elapsed)",
+                                n.detail.as_deref().unwrap_or(WINDOW_ELAPSED),
+                                crate::lifecycle::CONFIRMATION_WINDOW_SECS
+                            ),
+                            (_, Some(WINDOW_ELAPSED)) => format!(
+                                "{who}: confirmation window elapsed ({}s limit)",
+                                crate::provider::ALLOCATION_REQUEST_TIMEOUT.as_secs()
+                                    + crate::lifecycle::CONFIRMATION_WINDOW_SECS
+                            ),
+                            (_, Some(why)) => format!("{who}: {why}"),
+                            (_, None) => format!("{who}: record went {:?}", r.cache.state),
+                        };
+                        let (code, retryable) = match note {
+                            Some(n) => (n.code, n.retryable),
+                            None if window_elapsed => (FallbackCode::Timeout, true),
+                            None => (FallbackCode::Refused, false),
+                        };
+                        let retry = if retryable && allocator.discover {
+                            Some(allocator.clone())
+                        } else {
+                            None
+                        };
+                        let from_retry = *from_retry;
+                        self.fallback_from_delegated(code, why, retry, from_retry);
+                        true
+                    }
+                    None => {
+                        if started.elapsed() < DELEGATE_HOLD {
+                            return false;
+                        }
+                        let why = format!(
+                            "{who}: no answer within {}s (DELEGATE_HOLD limit)",
+                            DELEGATE_HOLD.as_secs()
+                        );
+                        let retry = if allocator.discover {
+                            Some(allocator.clone())
+                        } else {
+                            None
+                        };
+                        let from_retry = *from_retry;
+                        self.fallback_from_delegated(
+                            FallbackCode::Timeout,
+                            why,
+                            retry,
+                            from_retry,
+                        );
+                        true
+                    }
+                }
+            }
+        }
+    }
+
+    fn fallback_from_delegated(
+        &mut self,
+        code: FallbackCode,
+        why: String,
+        retry: Option<DelegatedOptions>,
+        from_retry: bool,
+    ) {
+        if from_retry {
+            if retry.is_some() {
+                let next = discovery_retry_every().as_secs();
+                eprintln!(
+                    "provision {}: {why}; probing again in {next}s",
+                    self.registry.canonical
+                );
+            } else {
+                eprintln!(
+                    "provision {}: {why}; no further allocator asks this pass",
+                    self.registry.canonical
+                );
+            }
+        } else {
+            eprintln!(
+                "provision {}: {why}; falling back to a funded registration",
+                self.registry.canonical
+            );
+        }
+        set_fallback(&self.registry.canonical, code, why);
+        let mut af = AwaitingFundingState::new(retry, Instant::now());
+        if from_retry {
+            af.asked_while_waiting = Some(Instant::now());
+        }
+        self.state = MachineState::AwaitingFunding(Box::new(af));
+    }
 }
 
 fn run_as(registries: Vec<Provision>, mine: u64) {
-    let mut waiting: Vec<FundingCandidate> = Vec::new();
+    let mut machines: Vec<RegistryMachine> = Vec::new();
     for Provision {
         registry: raw,
         rate_limit,
@@ -314,23 +660,398 @@ fn run_as(registries: Vec<Provision>, mine: u64) {
                 continue;
             }
         };
-        let active = ActivePass::enter_with(&registry.canonical, mine);
-        match try_free_phase(&registry, rate_limit, allocator.as_ref(), mine) {
-            FreeOutcome::Done => wait_confirmed(&registry, mine),
-            FreeOutcome::NeedsFunding { retry, entered } => {
-                waiting.push(FundingCandidate {
-                    registry,
-                    rate_limit,
-                    retry,
-                    entered,
-                    asked_while_waiting: None,
-                    _active: active,
-                });
-            }
+        machines.push(RegistryMachine::new(registry, rate_limit, allocator, mine));
+    }
+    drive_machines(machines, mine);
+}
+
+struct FundingQueue {
+    wallet_ready: Option<(String, Option<String>)>,
+    wallet_began: Option<Instant>,
+    wallet_due: Duration,
+    wallet_noticed: bool,
+    reserve: Option<(u128, ReserveBasis)>,
+    waited: Duration,
+    due: Duration,
+}
+
+impl FundingQueue {
+    fn new() -> Self {
+        Self {
+            wallet_ready: None,
+            wallet_began: None,
+            wallet_due: Duration::ZERO,
+            wallet_noticed: false,
+            reserve: None,
+            waited: Duration::ZERO,
+            due: Duration::ZERO,
         }
     }
-    if !waiting.is_empty() {
-        run_funding_phase(waiting, mine);
+
+    fn tick(&mut self, machines: &mut [RegistryMachine], mine: u64) -> bool {
+        let mut primary_backend: Option<crate::provider::Backend> = None;
+        for m in machines.iter_mut() {
+            let MachineState::AwaitingFunding(af) = &mut m.state else {
+                continue;
+            };
+            if af.backend.is_none() {
+                match backend_of(&m.registry) {
+                    Ok(b) => af.backend = Some(b),
+                    Err(e) => {
+                        eprintln!("provision {}: {}", m.registry.canonical, e.message);
+                        record(&m.registry.canonical, Step::Refused, e.message);
+                        m.finish(MachineState::Terminal);
+                        continue;
+                    }
+                }
+            }
+            if primary_backend.is_none() {
+                primary_backend = af.backend;
+            }
+        }
+        let Some(primary_backend) = primary_backend else {
+            return false;
+        };
+
+        if self.wallet_ready.is_none() {
+            for m in machines.iter_mut() {
+                if let MachineState::AwaitingFunding(af) = &mut m.state {
+                    if !af.logged_wallet_wait {
+                        af.logged_wallet_wait = true;
+                        record(&m.registry.canonical, Step::WaitingForWallet, "");
+                    }
+                }
+            }
+            let began = *self.wallet_began.get_or_insert_with(Instant::now);
+            let elapsed = began.elapsed();
+            if elapsed < self.wallet_due {
+                return false;
+            }
+            if let Ok(status) = primary_backend.payer.wallet_status() {
+                match status.get("state").and_then(|x| x.as_str()) {
+                    Some("ready") => {
+                        self.wallet_ready = Some(wallet_payer_info(&status));
+                    }
+                    Some("failed") => {
+                        let detail = status.get("detail").and_then(|x| x.as_str()).unwrap_or("");
+                        let msg =
+                            format!("the registry module's wallet failed to come up: {detail}");
+                        for m in machines.iter_mut() {
+                            if matches!(m.state, MachineState::AwaitingFunding(_)) {
+                                eprintln!("provision {}: {msg}", m.registry.canonical);
+                                record(&m.registry.canonical, Step::Refused, msg.clone());
+                                m.finish(MachineState::Terminal);
+                            }
+                        }
+                        return false;
+                    }
+                    Some("pending") if elapsed >= WALLET_WAIT_NOTICE && !self.wallet_noticed => {
+                        self.wallet_noticed = true;
+                        let detail =
+                            status.get("detail").and_then(|x| x.as_str()).unwrap_or("");
+                        for m in machines.iter_mut() {
+                            if matches!(m.state, MachineState::AwaitingFunding(_)) {
+                                eprintln!(
+                                    "provision {}: still waiting for the wallet after {}s: {detail}",
+                                    m.registry.canonical,
+                                    elapsed.as_secs()
+                                );
+                                record(
+                                    &m.registry.canonical,
+                                    Step::WaitingForWallet,
+                                    format!("{}s: {detail}", elapsed.as_secs()),
+                                );
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if self.wallet_ready.is_none() {
+                let waited = began.elapsed();
+                self.wallet_due = waited + read_interval(waited);
+                return false;
+            }
+        }
+
+        let Some((payer, payer_public_key)) = self.wallet_ready.clone() else {
+            return false;
+        };
+
+        let (reserve, basis) = match self.reserve {
+            Some(prev) => prev,
+            None => {
+                let init = fee_reserve(primary_backend.payer.fee_state());
+                self.reserve = Some(init);
+                init
+            }
+        };
+
+        // Per-registry bounded retry probe for missing bounds.
+        let now = Instant::now();
+        let mut newly_priced = false;
+        for m in machines.iter_mut() {
+            if superseded(mine) {
+                return false;
+            }
+            let MachineState::AwaitingFunding(af) = &mut m.state else {
+                continue;
+            };
+            if af.price.is_some() || now < af.next_bounds_retry {
+                continue;
+            }
+            let Some(backend) = af.backend else {
+                continue;
+            };
+            match probe_registration_price(backend, &m.registry, m.rate_limit) {
+                PriceProbe::Ready(price) => {
+                    af.price = Some(price);
+                    af.bounds_attempts = 0;
+                    log_basis(&m.registry.canonical, reserve, basis);
+                    if !af.logged_initial_funding {
+                        af.logged_initial_funding = true;
+                        let required = price.saturating_add(reserve);
+                        record_funding(
+                            &m.registry.canonical,
+                            format!(
+                                "{payer} needs {required} native ({price} price + {reserve} fee reserve)"
+                            ),
+                            Funding {
+                                payer: payer.clone(),
+                                payer_public_key: payer_public_key.clone(),
+                                required,
+                                price,
+                                fee_reserve: reserve,
+                                balance: None,
+                            },
+                        );
+                    }
+                    newly_priced = true;
+                }
+                PriceProbe::Transient(msg) => {
+                    af.bounds_attempts = af.bounds_attempts.saturating_add(1);
+                    let delay = bounds_retry_backoff(af.bounds_attempts);
+                    af.next_bounds_retry = Instant::now() + delay;
+                    eprintln!(
+                        "provision {}: registry bounds read failed (will retry in {}s): {msg}",
+                        m.registry.canonical,
+                        delay.as_secs()
+                    );
+                    record(
+                        &m.registry.canonical,
+                        Step::AwaitingFunding,
+                        format!("waiting for registry bounds: {msg}"),
+                    );
+                }
+                PriceProbe::Refused(msg) => {
+                    eprintln!("provision {}: {msg}", m.registry.canonical);
+                    record(&m.registry.canonical, Step::Refused, msg);
+                    m.finish(MachineState::Terminal);
+                }
+            }
+        }
+        if newly_priced {
+            self.due = self.waited;
+        }
+
+        if self.waited < self.due {
+            self.waited = self.waited.saturating_add(TICK);
+            return false;
+        }
+
+        let (mut reserve, mut basis) = (reserve, basis);
+        if self.waited > Duration::ZERO {
+            let (r, b) = fee_reserve(primary_backend.payer.fee_state());
+            if std::mem::discriminant(&b) != std::mem::discriminant(&basis) {
+                for m in machines.iter() {
+                    if let MachineState::AwaitingFunding(af) = &m.state {
+                        if af.price.is_some() {
+                            log_basis(&m.registry.canonical, r, b);
+                        }
+                    }
+                }
+            }
+            (reserve, basis) = (r, b);
+            self.reserve = Some((reserve, basis));
+        }
+
+        let mut funded_next = false;
+        let any_priced = machines.iter().any(|m| {
+            matches!(
+                &m.state,
+                MachineState::AwaitingFunding(af) if af.price.is_some()
+            )
+        });
+        if any_priced {
+            match primary_backend.payer.payer_balance() {
+                Ok(balance) => {
+                    let ready_idx = machines.iter().position(|m| {
+                        matches!(
+                            &m.state,
+                            MachineState::AwaitingFunding(af)
+                                if af.price.is_some_and(|price| balance >= price.saturating_add(reserve))
+                        )
+                    });
+                    if let Some(idx) = ready_idx {
+                        submit_funded_machine(&mut machines[idx], mine);
+                        funded_next = true;
+                    } else {
+                        for m in machines.iter_mut() {
+                            let MachineState::AwaitingFunding(af) = &mut m.state else {
+                                continue;
+                            };
+                            let Some(price) = af.price else {
+                                continue;
+                            };
+                            let required = price.saturating_add(reserve);
+                            if af.announced != Some((balance, required)) {
+                                eprintln!(
+                                    "provision {}: waiting for {payer} to hold {required} native \
+                                     ({price} price + {reserve} fee reserve); it holds {balance}",
+                                    m.registry.canonical
+                                );
+                                af.announced = Some((balance, required));
+                            }
+                            record_funding(
+                                &m.registry.canonical,
+                                format!(
+                                    "{payer} needs {required} native \
+                                     ({price} price + {reserve} fee reserve); it holds {balance}"
+                                ),
+                                Funding {
+                                    payer: payer.clone(),
+                                    payer_public_key: payer_public_key.clone(),
+                                    required,
+                                    price,
+                                    fee_reserve: reserve,
+                                    balance: Some(balance),
+                                },
+                            );
+                        }
+                    }
+                }
+                Err(e) => {
+                    if let Some(first) = machines
+                        .iter()
+                        .find(|m| matches!(m.state, MachineState::AwaitingFunding(_)))
+                    {
+                        eprintln!(
+                            "provision {}: balance read failed: {}",
+                            first.registry.canonical, e.message
+                        );
+                    }
+                }
+            }
+        }
+        self.due = if funded_next {
+            self.waited
+        } else {
+            self.waited + read_interval(self.waited)
+        };
+        if !funded_next {
+            self.waited = self.waited.saturating_add(TICK);
+        }
+        funded_next
+    }
+}
+
+fn drive_machines(mut machines: Vec<RegistryMachine>, mine: u64) {
+    let mut funding = FundingQueue::new();
+    while !machines.is_empty() {
+        if superseded(mine) {
+            return;
+        }
+        // Phase A: advance every Discovering, Allocating, and PendingConfirmation machine
+        // independently so free allocations never wait behind a sibling's funding or confirmation.
+        for m in &mut machines {
+            if superseded(mine) {
+                return;
+            }
+            match m.state {
+                MachineState::Discovering { .. } => {
+                    m.step_discovering(mine);
+                }
+                MachineState::Allocating { .. } => {
+                    m.step_allocating();
+                }
+                MachineState::PendingConfirmation(_) => {
+                    let _ = m.step_pending_confirmation();
+                }
+                MachineState::AwaitingFunding(_) | MachineState::Active | MachineState::Terminal => {}
+            }
+        }
+        machines.retain(|m| !m.is_done());
+        if machines.is_empty() {
+            return;
+        }
+        if machines.iter().any(|m| {
+            matches!(
+                m.state,
+                MachineState::Discovering { .. } | MachineState::Allocating { .. }
+            )
+        }) {
+            continue;
+        }
+
+        // Phase B: adoption check and periodic allocator retry for AwaitingFunding machines.
+        let mut progressed = false;
+        for m in &mut machines {
+            if superseded(mine) {
+                return;
+            }
+            let MachineState::AwaitingFunding(af) = &mut m.state else {
+                continue;
+            };
+            if live_or_adopted(&m.registry) {
+                clear_fallback(&m.registry.canonical);
+                record(&m.registry.canonical, Step::Done, "membership already present");
+                m.finish(MachineState::Active);
+                progressed = true;
+                continue;
+            }
+            let retry_due = af.retry.is_some()
+                && af.asked_while_waiting.unwrap_or(af.entered).elapsed()
+                    >= discovery_retry_every();
+            if retry_due {
+                match ask_again(&m.registry, m.rate_limit, &mut af.retry) {
+                    AskAgain::Done => {
+                        m.finish(MachineState::Active);
+                        progressed = true;
+                    }
+                    AskAgain::Locked => {
+                        m.finish(MachineState::Terminal);
+                        progressed = true;
+                    }
+                    AskAgain::Submitted(pending) => {
+                        m.state = MachineState::PendingConfirmation(pending);
+                        m.step_pending_confirmation();
+                        progressed = true;
+                    }
+                    AskAgain::NotGranted => {
+                        af.asked_while_waiting = Some(Instant::now());
+                        funding.due = funding.waited;
+                    }
+                }
+            }
+        }
+        machines.retain(|m| !m.is_done());
+        if machines.is_empty() {
+            return;
+        }
+        if progressed {
+            continue;
+        }
+
+        // Phase C: advance coordinated payer-funding queue for remaining AwaitingFunding machines.
+        let funded_next = funding.tick(&mut machines, mine);
+        machines.retain(|m| !m.is_done());
+        if machines.is_empty() {
+            return;
+        }
+        if funded_next {
+            continue;
+        }
+        std::thread::sleep(TICK);
     }
 }
 
@@ -344,6 +1065,7 @@ pub(crate) fn pending_membership_present(registry: &registry_id::CanonicalRegist
         .unwrap_or(false)
 }
 
+#[cfg(test)]
 pub(crate) fn wait_confirmed(registry: &registry_id::CanonicalRegistryId, mine: u64) {
     let started = Instant::now();
     while pending_membership_present(registry) {
@@ -502,19 +1224,25 @@ fn settle_live(registry: &registry_id::CanonicalRegistryId, mine: u64) -> Live {
     }
 }
 
+enum AskAgain {
+    Done,
+    Locked,
+    Submitted(PendingConfirm),
+    NotGranted,
+}
+
 fn ask_again(
     registry: &registry_id::CanonicalRegistryId,
     rate_limit: u64,
     retry: &mut Option<DelegatedOptions>,
-    mine: u64,
-) -> bool {
+) -> AskAgain {
     if live_or_adopted(registry) {
         clear_fallback(&registry.canonical);
         record(&registry.canonical, Step::Done, "membership already present");
-        return true;
+        return AskAgain::Done;
     }
     let Some(a) = retry.as_ref().cloned() else {
-        return false;
+        return AskAgain::NotGranted;
     };
     let who = allocator_who(registry, &a);
     let next = discovery_retry_every().as_secs();
@@ -529,7 +1257,7 @@ fn ask_again(
                 "provision {}: discover failed: {e}; probing again in {next}s",
                 registry.canonical
             );
-            return false;
+            return AskAgain::NotGranted;
         }
         Ok(DiscoverReply::Unavailable(e)) => {
             eprintln!(
@@ -542,7 +1270,7 @@ fn ask_again(
                 format!("{who}: {e}"),
             );
             *retry = None;
-            return false;
+            return AskAgain::NotGranted;
         }
         Ok(DiscoverReply::Listed {
             joined: false,
@@ -563,15 +1291,20 @@ fn ask_again(
             registry.canonical
         );
         set_fallback(&registry.canonical, FallbackCode::NotFound, why);
-        return false;
+        return AskAgain::NotGranted;
     }
-    match delegate_one(registry, rate_limit, &a, mine) {
-        Delegated::Granted => {
-            clear_fallback(&registry.canonical);
-            true
+    match submit_delegated(registry, rate_limit, &a) {
+        DelegatedSubmit::Submitted { hash, who } => {
+            AskAgain::Submitted(PendingConfirm::Delegated(Box::new(DelegatedPending {
+                hash,
+                allocator: a,
+                who,
+                started: Instant::now(),
+                attribution_started: None,
+                from_retry: true,
+            })))
         }
-        Delegated::Superseded => true,
-        Delegated::Locked(why) => {
+        DelegatedSubmit::Locked(why) => {
             record(
                 &registry.canonical,
                 Step::AwaitingFunding,
@@ -581,24 +1314,24 @@ fn ask_again(
                 "provision {}: {why} — unlock the keystore and restart (or ensure_membership) to provision",
                 registry.canonical
             );
-            true
+            AskAgain::Locked
         }
-        Delegated::Missed(code, why) => {
+        DelegatedSubmit::Missed(code, why) => {
             eprintln!(
                 "provision {}: {why}; probing again in {next}s",
                 registry.canonical
             );
             set_fallback(&registry.canonical, code, why);
-            false
+            AskAgain::NotGranted
         }
-        Delegated::Refused(code, why) => {
+        DelegatedSubmit::Refused(code, why) => {
             eprintln!(
                 "provision {}: {why}; no further allocator asks this pass",
                 registry.canonical
             );
             set_fallback(&registry.canonical, code, why);
             *retry = None;
-            false
+            AskAgain::NotGranted
         }
     }
 }
@@ -631,138 +1364,6 @@ fn first_look(registry: &registry_id::CanonicalRegistryId, a: &DelegatedOptions)
     }
 }
 
-enum FreeOutcome {
-    Done,
-    NeedsFunding {
-        retry: Option<DelegatedOptions>,
-        entered: Instant,
-    },
-}
-
-fn try_free_phase(
-    registry: &registry_id::CanonicalRegistryId,
-    rate_limit: u64,
-    allocator: Option<&DelegatedOptions>,
-    mine: u64,
-) -> FreeOutcome {
-    let entered = Instant::now();
-    clear_fallback(&registry.canonical);
-    match settle_live(registry, mine) {
-        Live::Usable => {
-            record(
-                &registry.canonical,
-                Step::Done,
-                "membership already present",
-            );
-            return FreeOutcome::Done;
-        }
-        Live::StillPending => {
-            record(&registry.canonical, Step::Done, "membership pending");
-            return FreeOutcome::Done;
-        }
-        Live::Superseded => return FreeOutcome::Done,
-        Live::Failed(why) => {
-            eprintln!(
-                "provision {}: earlier registration failed ({why}); provisioning anew",
-                registry.canonical
-            );
-            let code = if why == WINDOW_ELAPSED {
-                FallbackCode::Timeout
-            } else {
-                FallbackCode::Refused
-            };
-            set_fallback(&registry.canonical, code, why);
-        }
-        Live::None => {}
-    }
-    if let Some(s) = crate::sealed_store::store::current() {
-        let records = records_for_registry(&s, registry);
-        if let Some(r) = records.iter().find(|r| r.quarantined) {
-            record(
-                &registry.canonical,
-                Step::Refused,
-                format!(
-                    "membership {} is quarantined (local metadata failed its MAC); \
-                     not registering a replacement — inspect with get_memberships, \
-                     then register_membership deliberately",
-                    r.hash
-                ),
-            );
-            return FreeOutcome::Done;
-        }
-    }
-
-    let mut retry: Option<DelegatedOptions> = None;
-    let listed = allocator.filter(|a| {
-        if !a.probe_first {
-            return true;
-        }
-        let who = allocator_who(registry, a);
-        record(
-            &registry.canonical,
-            Step::Delegating,
-            format!("looking for {who}"),
-        );
-        let (code, why) = match first_look(registry, a) {
-            FirstLook::Listed => return true,
-            FirstLook::Miss(why) => {
-                retry = Some((*a).clone());
-                (FallbackCode::NotFound, why)
-            }
-            FirstLook::Gone(why) => (FallbackCode::Unavailable, why),
-        };
-        eprintln!(
-            "provision {}: {who}: {why}; falling back to a funded registration",
-            registry.canonical
-        );
-        set_fallback(&registry.canonical, code, format!("{who}: {why}"));
-        false
-    });
-    if let Some(a) = listed {
-        match delegate_one(registry, rate_limit, a, mine) {
-            Delegated::Granted | Delegated::Superseded => return FreeOutcome::Done,
-            Delegated::Locked(why) => {
-                record(
-                    &registry.canonical,
-                    Step::AwaitingFunding,
-                    "keystore locked",
-                );
-                eprintln!(
-                    "provision {}: {why} — unlock the keystore and restart (or ensure_membership) to provision",
-                    registry.canonical
-                );
-                return FreeOutcome::Done;
-            }
-            Delegated::Refused(code, why) => {
-                eprintln!(
-                    "provision {}: {why}; falling back to a funded registration",
-                    registry.canonical
-                );
-                set_fallback(&registry.canonical, code, why);
-            }
-            Delegated::Missed(code, why) => {
-                eprintln!(
-                    "provision {}: {why}; falling back to a funded registration",
-                    registry.canonical
-                );
-                if a.discover {
-                    retry = Some(a.clone());
-                }
-                set_fallback(&registry.canonical, code, why);
-            }
-        }
-    }
-
-    FreeOutcome::NeedsFunding { retry, entered }
-}
-
-struct PreparedFunding {
-    candidate: FundingCandidate,
-    backend: crate::provider::Backend,
-    price: Option<u128>,
-    announced: Option<(u128, u128)>,
-}
-
 enum PriceProbe {
     Ready(u128),
     Transient(String),
@@ -771,12 +1372,13 @@ enum PriceProbe {
 
 fn probe_registration_price(
     backend: crate::provider::Backend,
-    candidate: &FundingCandidate,
+    registry: &registry_id::CanonicalRegistryId,
+    rate_limit: u64,
 ) -> PriceProbe {
-    if let Some(msg) = crate::provider::registry_problem(backend.registry, &candidate.registry) {
+    if let Some(msg) = crate::provider::registry_problem(backend.registry, registry) {
         return PriceProbe::Refused(msg);
     }
-    let bounds = match backend.registry.get_registry_bounds(&candidate.registry) {
+    let bounds = match backend.registry.get_registry_bounds(registry) {
         Ok(bounds) => bounds,
         Err(e) if is_retryable_submit_error(&e) => return PriceProbe::Transient(e.message),
         Err(e) => return PriceProbe::Refused(e.message),
@@ -788,7 +1390,7 @@ fn probe_registration_price(
     else {
         return PriceProbe::Refused("registry bounds carry no price_per_unit".to_owned());
     };
-    PriceProbe::Ready(price_per_unit.saturating_mul(u128::from(candidate.rate_limit)))
+    PriceProbe::Ready(price_per_unit.saturating_mul(u128::from(rate_limit)))
 }
 
 fn wallet_payer_info(status: &serde_json::Value) -> (String, Option<String>) {
@@ -805,359 +1407,82 @@ fn wallet_payer_info(status: &serde_json::Value) -> (String, Option<String>) {
     (payer, payer_public_key)
 }
 
-fn run_funding_phase(candidates: Vec<FundingCandidate>, mine: u64) {
-    let mut with_backend: Vec<(FundingCandidate, crate::provider::Backend)> = Vec::new();
-    for c in candidates {
-        match backend_of(&c.registry) {
-            Ok(backend) => with_backend.push((c, backend)),
-            Err(e) => {
-                eprintln!("provision {}: {}", c.registry.canonical, e.message);
-                record(&c.registry.canonical, Step::Refused, e.message);
-            }
-        }
-    }
-    if with_backend.is_empty() {
-        return;
-    }
-
-    for (c, _) in &with_backend {
-        record(&c.registry.canonical, Step::WaitingForWallet, "");
-    }
-    let primary_backend = with_backend[0].1;
-    let began = Instant::now();
-    let mut noticed = false;
-    let ready_status = loop {
-        if superseded(mine) {
-            return;
-        }
-        if let Ok(status) = primary_backend.payer.wallet_status() {
-            match status.get("state").and_then(|x| x.as_str()) {
-                Some("ready") => break status,
-                Some("failed") => {
-                    let detail = status.get("detail").and_then(|x| x.as_str()).unwrap_or("");
-                    let msg =
-                        format!("the registry module's wallet failed to come up: {detail}");
-                    for (c, _) in &with_backend {
-                        eprintln!("provision {}: {msg}", c.registry.canonical);
-                        record(&c.registry.canonical, Step::Refused, msg.clone());
-                    }
-                    return;
-                }
-                Some("pending") => {
-                    let waited = began.elapsed();
-                    if waited >= WALLET_WAIT_NOTICE && !noticed {
-                        noticed = true;
-                        let detail = status.get("detail").and_then(|x| x.as_str()).unwrap_or("");
-                        for (c, _) in &with_backend {
-                            eprintln!(
-                                "provision {}: still waiting for the wallet after {}s: {detail}",
-                                c.registry.canonical,
-                                waited.as_secs()
-                            );
-                            record(
-                                &c.registry.canonical,
-                                Step::WaitingForWallet,
-                                format!("{}s: {detail}", waited.as_secs()),
-                            );
-                        }
-                    }
-                }
-                _ => {}
-            }
-        }
-        let waited = began.elapsed();
-        let due = waited + read_interval(waited);
-        while began.elapsed() < due {
-            if superseded(mine) {
-                return;
-            }
-            std::thread::sleep(TICK);
-        }
-    };
-
-    let mut prepared: Vec<PreparedFunding> = Vec::new();
-    for (c, backend) in with_backend {
-        if superseded(mine) {
-            return;
-        }
-        match probe_registration_price(backend, &c) {
-            PriceProbe::Ready(price) => {
-                prepared.push(PreparedFunding {
-                    candidate: c,
-                    backend,
-                    price: Some(price),
-                    announced: None,
-                });
-            }
-            PriceProbe::Transient(msg) => {
-                eprintln!(
-                    "provision {}: registry bounds read failed (will retry): {msg}",
-                    c.registry.canonical
-                );
-                record(
-                    &c.registry.canonical,
-                    Step::AwaitingFunding,
-                    format!("waiting for registry bounds: {msg}"),
-                );
-                prepared.push(PreparedFunding {
-                    candidate: c,
-                    backend,
-                    price: None,
-                    announced: None,
-                });
-            }
-            PriceProbe::Refused(msg) => {
-                eprintln!("provision {}: {msg}", c.registry.canonical);
-                record(&c.registry.canonical, Step::Refused, msg);
-            }
-        }
-    }
-    if prepared.is_empty() {
-        return;
-    }
-
-    let (mut reserve, mut basis) = fee_reserve(primary_backend.payer.fee_state());
-    let (payer, payer_public_key) = wallet_payer_info(&ready_status);
-    for p in &prepared {
-        let Some(price) = p.price else {
-            continue;
-        };
-        log_basis(&p.candidate.registry.canonical, reserve, basis);
-        let required = price.saturating_add(reserve);
-        record_funding(
-            &p.candidate.registry.canonical,
-            format!("{payer} needs {required} native ({price} price + {reserve} fee reserve)"),
-            Funding {
-                payer: payer.clone(),
-                payer_public_key: payer_public_key.clone(),
-                required,
-                price,
-                fee_reserve: reserve,
-                balance: None,
-            },
-        );
-    }
-
-    let mut waited = Duration::ZERO;
-    let mut due = Duration::ZERO;
-    while !prepared.is_empty() {
-        if superseded(mine) {
-            return;
-        }
-        let mut idx = 0;
-        while idx < prepared.len() {
-            if superseded(mine) {
-                return;
-            }
-            let retry_due = prepared[idx].candidate.retry.is_some()
-                && prepared[idx]
-                    .candidate
-                    .asked_while_waiting
-                    .unwrap_or(prepared[idx].candidate.entered)
-                    .elapsed()
-                    >= discovery_retry_every();
-            if retry_due {
-                let done = {
-                    let c = &mut prepared[idx].candidate;
-                    ask_again(&c.registry, c.rate_limit, &mut c.retry, mine)
-                };
-                if done {
-                    prepared.remove(idx);
-                    continue;
-                }
-                prepared[idx].candidate.asked_while_waiting = Some(Instant::now());
-                due = waited;
-            }
-            idx += 1;
-        }
-        if prepared.is_empty() {
-            return;
-        }
-
-        if waited >= due {
-            let mut i = 0;
-            while i < prepared.len() {
-                if live_or_adopted(&prepared[i].candidate.registry) {
-                    clear_fallback(&prepared[i].candidate.registry.canonical);
-                    record(
-                        &prepared[i].candidate.registry.canonical,
-                        Step::Done,
-                        "membership already present",
-                    );
-                    prepared.remove(i);
-                } else {
-                    i += 1;
-                }
-            }
-            if prepared.is_empty() {
-                return;
-            }
-            if waited > Duration::ZERO {
-                let (r, b) = fee_reserve(primary_backend.payer.fee_state());
-                if std::mem::discriminant(&b) != std::mem::discriminant(&basis) {
-                    for p in &prepared {
-                        if p.price.is_some() {
-                            log_basis(&p.candidate.registry.canonical, r, b);
-                        }
-                    }
-                }
-                (reserve, basis) = (r, b);
-
-                let mut i = 0;
-                while i < prepared.len() {
-                    if superseded(mine) {
-                        return;
-                    }
-                    if prepared[i].price.is_some() {
-                        i += 1;
-                        continue;
-                    }
-                    match probe_registration_price(prepared[i].backend, &prepared[i].candidate) {
-                        PriceProbe::Ready(price) => {
-                            prepared[i].price = Some(price);
-                            log_basis(&prepared[i].candidate.registry.canonical, reserve, basis);
-                            i += 1;
-                        }
-                        PriceProbe::Transient(msg) => {
-                            eprintln!(
-                                "provision {}: registry bounds read failed (will retry): {msg}",
-                                prepared[i].candidate.registry.canonical
-                            );
-                            record(
-                                &prepared[i].candidate.registry.canonical,
-                                Step::AwaitingFunding,
-                                format!("waiting for registry bounds: {msg}"),
-                            );
-                            i += 1;
-                        }
-                        PriceProbe::Refused(msg) => {
-                            let canonical = prepared[i].candidate.registry.canonical.clone();
-                            eprintln!("provision {canonical}: {msg}");
-                            record(&canonical, Step::Refused, msg);
-                            prepared.remove(i);
-                        }
-                    }
-                }
-                if prepared.is_empty() {
-                    return;
-                }
-            }
-            let mut funded_next = false;
-            if prepared.iter().any(|p| p.price.is_some()) {
-                match primary_backend.payer.payer_balance() {
-                    Ok(balance) => {
-                        if let Some(ready_idx) = prepared.iter().position(|p| {
-                            p.price
-                                .is_some_and(|price| balance >= price.saturating_add(reserve))
-                        }) {
-                            let mut ready = prepared.remove(ready_idx);
-                            submit_funded_candidate(&mut ready, mine);
-                            funded_next = true;
-                        } else {
-                            for p in &mut prepared {
-                                let Some(price) = p.price else {
-                                    continue;
-                                };
-                                let required = price.saturating_add(reserve);
-                                if p.announced != Some((balance, required)) {
-                                    eprintln!(
-                                        "provision {}: waiting for {payer} to hold {required} native \
-                                         ({price} price + {reserve} fee reserve); it holds {balance}",
-                                        p.candidate.registry.canonical
-                                    );
-                                    p.announced = Some((balance, required));
-                                }
-                                record_funding(
-                                    &p.candidate.registry.canonical,
-                                    format!(
-                                        "{payer} needs {required} native \
-                                         ({price} price + {reserve} fee reserve); it holds {balance}"
-                                    ),
-                                    Funding {
-                                        payer: payer.clone(),
-                                        payer_public_key: payer_public_key.clone(),
-                                        required,
-                                        price,
-                                        fee_reserve: reserve,
-                                        balance: Some(balance),
-                                    },
-                                );
-                            }
-                        }
-                    }
-                    Err(e) => eprintln!(
-                        "provision {}: balance read failed: {}",
-                        prepared[0].candidate.registry.canonical, e.message
-                    ),
-                }
-            }
-            due = if funded_next {
-                waited
-            } else {
-                waited + read_interval(waited)
-            };
-            if funded_next {
-                continue;
-            }
-        }
-        std::thread::sleep(TICK);
-        waited = waited.saturating_add(TICK);
-    }
-}
-
-fn submit_funded_candidate(p: &mut PreparedFunding, mine: u64) {
-    let registry = &p.candidate.registry;
-    let rate_limit = p.candidate.rate_limit;
+fn submit_funded_machine(m: &mut RegistryMachine, mine: u64) {
     if superseded(mine) {
+        m.finish(MachineState::Terminal);
         return;
     }
-    if p.candidate.retry.is_some() && p.candidate.asked_while_waiting.is_none() {
-        while p.candidate.entered.elapsed() < discovery_retry_every() {
-            if superseded(mine) {
-                return;
+    if let MachineState::AwaitingFunding(af) = &mut m.state {
+        if af.retry.is_some() && af.asked_while_waiting.is_none() {
+            while af.entered.elapsed() < discovery_retry_every() {
+                if superseded(mine) {
+                    m.finish(MachineState::Terminal);
+                    return;
+                }
+                std::thread::sleep(
+                    TICK.min(discovery_retry_every().saturating_sub(af.entered.elapsed())),
+                );
             }
-            std::thread::sleep(
-                TICK.min(discovery_retry_every().saturating_sub(p.candidate.entered.elapsed())),
-            );
-        }
-        if ask_again(registry, rate_limit, &mut p.candidate.retry, mine) {
-            return;
+            match ask_again(&m.registry, m.rate_limit, &mut af.retry) {
+                AskAgain::Done => {
+                    m.finish(MachineState::Active);
+                    return;
+                }
+                AskAgain::Locked => {
+                    m.finish(MachineState::Terminal);
+                    return;
+                }
+                AskAgain::Submitted(pending) => {
+                    m.state = MachineState::PendingConfirmation(pending);
+                    m.step_pending_confirmation();
+                    return;
+                }
+                AskAgain::NotGranted => {
+                    af.asked_while_waiting = Some(Instant::now());
+                }
+            }
         }
     }
     wait_confirmed_any(mine);
     if superseded(mine) {
+        m.finish(MachineState::Terminal);
         return;
     }
-    if live_or_adopted(registry) {
-        clear_fallback(&registry.canonical);
-        record(&registry.canonical, Step::Done, "membership already present");
+    if live_or_adopted(&m.registry) {
+        clear_fallback(&m.registry.canonical);
+        record(&m.registry.canonical, Step::Done, "membership already present");
+        m.finish(MachineState::Active);
         return;
     }
-    record(&registry.canonical, Step::Registering, "");
+    record(&m.registry.canonical, Step::Registering, "");
     let store = crate::sealed_store::store::current_or_uninit();
-    match register_scoped(store, registry, REGISTRY_WIDE, rate_limit, None) {
+    match register_scoped(store, &m.registry, REGISTRY_WIDE, m.rate_limit, None) {
         Ok(_) => {
-            record(&registry.canonical, Step::Done, "submitted");
+            record(&m.registry.canonical, Step::Done, "submitted");
             eprintln!(
-                "provision {}: registered a registry-wide membership at rate {rate_limit}",
-                registry.canonical
+                "provision {}: registered a registry-wide membership at rate {}",
+                m.registry.canonical, m.rate_limit
             );
-            wait_confirmed(registry, mine);
+            m.state = MachineState::PendingConfirmation(PendingConfirm::Funded {
+                started: Instant::now(),
+            });
         }
         Err(e) if e.kind == ErrorKind::Locked => {
             record(
-                &registry.canonical,
+                &m.registry.canonical,
                 Step::AwaitingFunding,
                 "keystore locked",
             );
             eprintln!(
                 "provision {}: keystore is locked — unlock it and restart to provision",
-                registry.canonical
+                m.registry.canonical
             );
+            m.finish(MachineState::Terminal);
         }
         Err(e) => {
-            eprintln!("provision {}: {}", registry.canonical, e.message);
-            record(&registry.canonical, Step::Refused, e.message);
+            eprintln!("provision {}: {}", m.registry.canonical, e.message);
+            record(&m.registry.canonical, Step::Refused, e.message);
+            m.finish(MachineState::Terminal);
         }
     }
 }
@@ -1254,6 +1579,16 @@ fn record_funding(registry: &str, detail: impl Into<String>, funding: Funding) {
         detail.into(),
         Some(funding),
     );
+}
+
+#[cfg(test)]
+pub(crate) fn set_fallback_for_test(registry: &str, code: FallbackCode, why: impl Into<String>) {
+    set_fallback(registry, code, why);
+}
+
+#[cfg(test)]
+pub(crate) fn record_funding_for_test(registry: &str, detail: &str, funding: Funding) {
+    record_funding(registry, detail, funding);
 }
 
 pub(crate) fn mark_requested(registry: &str) {
@@ -2611,5 +2946,307 @@ mod tests {
             "delegated retry must reuse the original identity_commitment"
         );
         assert_eq!(pass.counts(), (2, 1, 0, 1));
+    }
+
+    #[test]
+    fn bounds_retry_backoff_is_bounded_and_monotone() {
+        let mut prev = Duration::ZERO;
+        for attempt in 0..=12 {
+            let d = bounds_retry_backoff(attempt);
+            assert!(d >= prev, "attempt {attempt}: {d:?} < {prev:?}");
+            assert!(d <= Duration::from_secs(30), "attempt {attempt}: {d:?} > 30s");
+            prev = d;
+        }
+        assert_eq!(bounds_retry_backoff(0), Duration::ZERO);
+        assert_eq!(bounds_retry_backoff(1), Duration::from_secs(1));
+        assert_eq!(bounds_retry_backoff(6), Duration::from_secs(30));
+        assert_eq!(bounds_retry_backoff(100), Duration::from_secs(30));
+    }
+
+    #[test]
+    fn transient_bounds_errors_retry_with_backoff_without_blocking_sibling_mix() {
+        use std::sync::atomic::AtomicUsize;
+        use std::sync::Arc;
+
+        use crate::provider::{Backend, Payer, ProviderMembership, RegisterCallback, Registry};
+
+        struct MultiBoundsRegistry {
+            relay: String,
+            relay_bounds_calls: Arc<AtomicUsize>,
+        }
+
+        impl Registry for MultiBoundsRegistry {
+            fn get_membership(
+                &self,
+                _: &registry_id::CanonicalRegistryId,
+                _: &str,
+            ) -> Result<Option<ProviderMembership>, ApiError> {
+                Ok(None)
+            }
+
+            fn register_async(
+                &self,
+                _: &registry_id::CanonicalRegistryId,
+                _: &str,
+                _: u64,
+                _: RegisterCallback,
+            ) -> Result<(), ApiError> {
+                Err(ApiError::new(ErrorKind::ProviderFailure, "unused"))
+            }
+
+            fn get_registry_bounds(
+                &self,
+                registry: &registry_id::CanonicalRegistryId,
+            ) -> Result<serde_json::Value, ApiError> {
+                if registry.canonical == self.relay {
+                    let n = self.relay_bounds_calls.fetch_add(1, Ordering::SeqCst);
+                    // Call 0 is register_scoped's bounds pre-check; calls 1 and 2 are
+                    // consecutive funding-phase bounds probes that must retry with backoff.
+                    if n < 3 {
+                        return Err(ApiError::new(
+                            ErrorKind::ProviderFailure,
+                            "sequencer bounds timeout",
+                        ));
+                    }
+                }
+                Ok(serde_json::json!({
+                    "price_per_unit": "1",
+                    "min_rate_limit": 1,
+                    "max_rate_limit": 1000,
+                }))
+            }
+
+            fn check_registry(
+                &self,
+                _: &registry_id::CanonicalRegistryId,
+            ) -> Result<serde_json::Value, ApiError> {
+                Err(ApiError::new(ErrorKind::ProviderFailure, "sequencer busy"))
+            }
+        }
+
+        struct StopAfterRelayPricedPayer;
+
+        impl Payer for StopAfterRelayPricedPayer {
+            fn wallet_status(&self) -> Result<serde_json::Value, ApiError> {
+                Ok(serde_json::json!({
+                    "detail": "",
+                    "payer": "fake",
+                    "payer_public_key": "00bb",
+                    "ready": true,
+                    "state": "ready",
+                }))
+            }
+
+            fn payer_balance(&self) -> Result<u128, ApiError> {
+                std::thread::spawn(|| {
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                    ensure::supersede();
+                });
+                Ok(0)
+            }
+
+            fn fee_state(&self) -> Result<serde_json::Value, ApiError> {
+                Err(ApiError::new(ErrorKind::ProviderFailure, "no quote"))
+            }
+        }
+
+        let _serial = crate::lock(&TEST_GLOBAL_LOCK);
+        crate::worker::reset_for_test();
+        let dir = std::env::temp_dir().join(format!(
+            "rln-state-machine-bounds-mix-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (imp, _store) = imp_with_store(dir.clone());
+        assert!(imp
+            .unlock_keystore("pw".into())
+            .contains(r#""unlocked":true"#));
+
+        let relay = registry_id::parse("fakens:local:sm-relay")
+            .unwrap()
+            .canonical;
+        let mix = registry_id::parse("fakens:local:sm-mix")
+            .unwrap()
+            .canonical;
+        let relay_bounds_calls = Arc::new(AtomicUsize::new(0));
+        let mix_activated_at = Arc::new(Mutex::new(None::<usize>));
+        let mix_activated_at_cb = Arc::clone(&mix_activated_at);
+        let relay_calls_cb = Arc::clone(&relay_bounds_calls);
+        let relay_for_alloc = relay.clone();
+
+        let reg_impl = Box::leak(Box::new(MultiBoundsRegistry {
+            relay: relay.clone(),
+            relay_bounds_calls: Arc::clone(&relay_bounds_calls),
+        }));
+        let tree_impl = Box::leak(Box::new(crate::provider::fake::FakeTree::default()));
+        let payer_impl = Box::leak(Box::new(StopAfterRelayPricedPayer));
+        crate::test_support::install_backend(Backend {
+            tree: tree_impl,
+            registry: reg_impl,
+            payer: payer_impl,
+        });
+        crate::test_support::install_allocator(Box::new(move |method, args| {
+            if method == "discover" {
+                return listed(1);
+            }
+            let cfg = args["config"].as_str().unwrap_or("");
+            if cfg == relay_for_alloc.rsplit(':').next().unwrap_or("") {
+                Ok(serde_json::json!({
+                    "kind": "refused",
+                    "reason": "credential_used",
+                    "error": "credential already used",
+                    "allocatorPeerId": "p",
+                    "discovered": true,
+                })
+                .to_string())
+            } else {
+                *crate::lock(&mix_activated_at_cb) = Some(relay_calls_cb.load(Ordering::SeqCst));
+                granted(args)
+            }
+        }));
+
+        let alloc = DelegatedOptions::from_allocator_block(Some(&serde_json::json!({})), "x")
+            .unwrap();
+        let ticket = ensure::supersede();
+        ensure::run_with(
+            vec![
+                ensure::Provision {
+                    registry: relay.clone(),
+                    rate_limit: 600,
+                    allocator: alloc.clone(),
+                },
+                ensure::Provision {
+                    registry: mix.clone(),
+                    rate_limit: 100,
+                    allocator: alloc,
+                },
+            ],
+            ticket,
+        );
+
+        assert_eq!(
+            *crate::lock(&mix_activated_at),
+            Some(1),
+            "Mix must activate free before Relay begins funding-phase bounds retries (1 = delegated pre-check only)"
+        );
+        assert_eq!(
+            relay_bounds_calls.load(Ordering::SeqCst),
+            4,
+            "Relay must retry transient get_registry_bounds errors with backoff until recovery"
+        );
+        assert_eq!(ensure::progress(&mix).unwrap().step, Step::Done);
+        let relay_step = ensure::progress(&relay).unwrap();
+        assert_eq!(relay_step.step, Step::AwaitingFunding);
+        assert_eq!(relay_step.funding.unwrap().price, 600);
+
+        *crate::lock(&crate::test_support::INSTALLED_ALLOCATOR) = None;
+        crate::sealed_store::store::publish(None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pending_confirmation_on_first_registry_does_not_block_sibling_free_allocation() {
+        let _serial = crate::lock(&TEST_GLOBAL_LOCK);
+        crate::worker::reset_for_test();
+        let dir = std::env::temp_dir().join(format!(
+            "rln-state-machine-pending-mix-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (imp, store) = imp_with_store(dir.clone());
+        assert!(imp
+            .unlock_keystore("pw".into())
+            .contains(r#""unlocked":true"#));
+
+        let relay = registry_id::parse("fakens:local:sm-pending-relay")
+            .unwrap()
+            .canonical;
+        let mix = registry_id::parse("fakens:local:sm-pending-mix")
+            .unwrap()
+            .canonical;
+
+        let tree_impl = Box::leak(Box::new(crate::provider::fake::FakeTree::default()));
+        let reg_impl = Box::leak(Box::new(crate::provider::fake::FakeRegistry {
+            membership: None,
+            bounds: Some(serde_json::json!({
+                "price_per_unit": "1",
+                "min_rate_limit": 1,
+                "max_rate_limit": 1000,
+            })),
+        }));
+        let payer_impl = Box::leak(Box::new(crate::provider::fake::FakePayer {
+            balance: Some(0),
+        }));
+        crate::test_support::install_backend(crate::provider::Backend {
+            tree: tree_impl,
+            registry: reg_impl,
+            payer: payer_impl,
+        });
+
+        let mix_granted = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mix_granted_cb = std::sync::Arc::clone(&mix_granted);
+        let relay_suffix = relay.rsplit(':').next().unwrap().to_owned();
+        crate::test_support::install_allocator(Box::new(move |method, args| {
+            if method == "discover" {
+                return listed(1);
+            }
+            if args["config"].as_str().unwrap_or("") == relay_suffix {
+                // Unconfirmed keeps Relay PendingConfirmation without waiting for CONFIRM_HOLD.
+                Ok(serde_json::json!({
+                    "kind": "unconfirmed",
+                    "reason": "timeout",
+                    "unconfirmed": true,
+                    "error": "read timeout",
+                    "allocatorPeerId": "p",
+                    "discovered": true,
+                })
+                .to_string())
+            } else {
+                mix_granted_cb.store(true, Ordering::SeqCst);
+                let out = granted(args);
+                // Supersede after Mix activates so the test does not wait out Relay's CONFIRM_HOLD.
+                std::thread::spawn(|| {
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                    ensure::supersede();
+                });
+                out
+            }
+        }));
+
+        let alloc =
+            DelegatedOptions::from_allocator_block(Some(&serde_json::json!({})), "x").unwrap();
+        let started = Instant::now();
+        let ticket = ensure::supersede();
+        ensure::run_with(
+            vec![
+                ensure::Provision {
+                    registry: relay.clone(),
+                    rate_limit: 600,
+                    allocator: alloc.clone(),
+                },
+                ensure::Provision {
+                    registry: mix.clone(),
+                    rate_limit: 100,
+                    allocator: alloc,
+                },
+            ],
+            ticket,
+        );
+
+        assert!(
+            mix_granted.load(Ordering::SeqCst),
+            "Mix must allocate free even while Relay sits in PendingConfirmation"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "Mix took {:?}, must not wait behind Relay's CONFIRM_HOLD",
+            started.elapsed()
+        );
+        assert_eq!(ensure::progress(&mix).unwrap().step, Step::Done);
+        assert!(store.records_for(&mix).iter().any(|r| r.cache.state.is_usable()));
+
+        *crate::lock(&crate::test_support::INSTALLED_ALLOCATOR) = None;
+        crate::sealed_store::store::publish(None);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

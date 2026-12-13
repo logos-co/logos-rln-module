@@ -264,6 +264,12 @@ pub(crate) fn delegated_submit_callback(
                         Some(AllocationFailure::Unconfirmed { error, timeout }) => {
                             note_granted_by(&hash, &v);
                             if m.state == MembershipState::Pending {
+                                let clamped =
+                                    now_unix().saturating_add(lifecycle::CONFIRMATION_WINDOW_SECS);
+                                m.confirm_deadline = Some(match m.confirm_deadline {
+                                    Some(existing) => existing.min(clamped),
+                                    None => clamped,
+                                });
                                 lifecycle::note_allocation_outcome(
                                     &hash,
                                     AllocationNote {
@@ -1648,6 +1654,79 @@ mod tests {
         assert!(
             store.records_for(&parsed.canonical).is_empty(),
             "fail-closed UnknownRegistry must not mint or insert a credential"
+        );
+
+        sealed_store::store::publish(None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unconfirmed_callback_clamps_delegated_confirm_deadline_to_confirmation_window() {
+        let _serial = crate::lock(&TEST_GLOBAL_LOCK);
+        let dir =
+            std::env::temp_dir().join(format!("rln-unconfirmed-clamp-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (_imp, store) = imp_with_store(dir.clone());
+        store.unlock("pw").unwrap();
+        let registry = format!("logos:local:{}", "70".repeat(32));
+        let account = "70".repeat(32);
+
+        // Early read_failed clamps the 810s delegated deadline down to now + 300s.
+        seed_membership(
+            &store,
+            "hc",
+            &registry,
+            &"51".repeat(32),
+            "",
+            &"e1".repeat(32),
+            MembershipState::Pending,
+            0,
+            100,
+        );
+        let before = now_unix();
+        let full_delegated = delegated_confirm_deadline(before);
+        store
+            .update_cache("hc", |m| m.confirm_deadline = Some(full_delegated))
+            .unwrap();
+        delegated_submit_callback(Arc::downgrade(&store), "hc".into(), account.clone())(Ok(
+            r#"{"kind":"unconfirmed","reason":"read_failed","unconfirmed":true,"error":"p: stream closed","allocatorPeerId":"p","discovered":true}"#
+                .to_string(),
+        ));
+        let after = now_unix();
+        let rec = store.membership("hc").unwrap();
+        assert_eq!(rec.cache.state, MembershipState::Pending);
+        let deadline = rec.cache.confirm_deadline.expect("deadline must be set");
+        assert!(
+            deadline >= before + lifecycle::CONFIRMATION_WINDOW_SECS
+                && deadline <= after + lifecycle::CONFIRMATION_WINDOW_SECS,
+            "expected clamped deadline ~now+300s, got {deadline} (before={before}, full={full_delegated})"
+        );
+        assert!(deadline < full_delegated);
+
+        // An already-tighter deadline must never be extended.
+        seed_membership(
+            &store,
+            "ht2",
+            &registry,
+            &"52".repeat(32),
+            "",
+            &"e2".repeat(32),
+            MembershipState::Pending,
+            0,
+            100,
+        );
+        let tight = before + 30;
+        store
+            .update_cache("ht2", |m| m.confirm_deadline = Some(tight))
+            .unwrap();
+        delegated_submit_callback(Arc::downgrade(&store), "ht2".into(), account)(Ok(
+            r#"{"kind":"unconfirmed","reason":"read_failed","unconfirmed":true,"error":"p: stream closed"}"#
+                .to_string(),
+        ));
+        assert_eq!(
+            store.membership("ht2").unwrap().cache.confirm_deadline,
+            Some(tight),
+            "clamping must never extend an already-tighter deadline"
         );
 
         sealed_store::store::publish(None);

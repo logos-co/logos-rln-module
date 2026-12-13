@@ -58,11 +58,10 @@ pub(crate) fn get_membership_state_impl(
     };
     let hash = &record.hash;
     let masked_allocation_failure = !record.cache.state.is_live()
-        && record
-            .cache
-            .failed_reason
-            .as_deref()
-            .is_some_and(|w| w.starts_with(crate::register::ALLOCATION_FAILED))
+        && record.cache.failed_reason.as_deref().is_some_and(|w| {
+            w.starts_with(crate::register::ALLOCATION_FAILED)
+                || w == crate::register::WINDOW_ELAPSED
+        })
         && ensure::is_running(&registry.canonical);
 
     let pm = match backend
@@ -368,7 +367,7 @@ mod tests {
     }
 
     #[test]
-    fn only_an_allocator_refusal_is_masked_while_provisioning_runs() {
+    fn only_an_allocator_or_window_failure_is_masked_while_provisioning_runs() {
         let _serial = crate::lock(&TEST_GLOBAL_LOCK);
         let dir = std::env::temp_dir().join(format!("rln-mask-window-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -379,7 +378,7 @@ mod tests {
         let rid = "b2".repeat(32);
         seed_membership(
             &store,
-            "hw",
+            "hs",
             &registry,
             &"45".repeat(32),
             "",
@@ -389,14 +388,98 @@ mod tests {
             100,
         );
         store
-            .update_cache("hw", |m| m.failed_reason = Some(WINDOW_ELAPSED.into()))
+            .update_cache("hs", |m| {
+                m.failed_reason = Some("submit_failed: insufficient balance".into())
+            })
             .unwrap();
         let _pass = ensure::ActivePass::enter(&canonical);
         ensure::mark_requested(&canonical);
         assert!(
             get_membership_state_impl(imp.store(), &registry, &rid).is_err(),
-            "window-failed: read through"
+            "submit_failed must read through instead of being masked"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn window_elapsed_is_masked_with_provisioning_while_ensure_runs() {
+        use crate::provider::fake::{self, FakePayer, FakeRegistry, FakeTree};
+        let _serial = crate::lock(&TEST_GLOBAL_LOCK);
+        let dir =
+            std::env::temp_dir().join(format!("rln-mask-window-prov-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (imp, store) = imp_with_store(dir.clone());
+        store.unlock("pw").unwrap();
+        let registry = "fakens:local:window-mask".to_string();
+        let canonical = registry_id::parse(&registry).unwrap().canonical;
+        let rid = "b3".repeat(32);
+        seed_membership(
+            &store,
+            "hw",
+            &registry,
+            &"46".repeat(32),
+            "",
+            &"f8".repeat(32),
+            MembershipState::Failed,
+            0,
+            100,
+        );
+        store
+            .update_cache("hw", |m| m.failed_reason = Some(WINDOW_ELAPSED.into()))
+            .unwrap();
+
+        crate::test_support::install_backend(fake::backend(
+            FakeTree::default(),
+            FakeRegistry {
+                membership: Some(None),
+                bounds: None,
+            },
+            FakePayer::default(),
+        ));
+        let pass = ensure::ActivePass::enter(&canonical);
+        ensure::record_funding_for_test(
+            &canonical,
+            "payer needs 1000",
+            ensure::Funding {
+                payer: "aa".repeat(32),
+                payer_public_key: Some("02".to_string() + &"bb".repeat(32)),
+                required: 1000,
+                price: 100,
+                fee_reserve: 900,
+                balance: Some(0),
+            },
+        );
+        ensure::set_fallback_for_test(
+            &canonical,
+            crate::lifecycle::FallbackCode::Timeout,
+            "allocator timed out (confirmation window 300s elapsed)",
+        );
+
+        let masked = get_membership_state_impl(imp.store(), &registry, &rid).unwrap();
+        assert_eq!(masked["state"], "unknown", "got: {masked}");
+        assert_eq!(masked["provisioning"]["step"], "awaiting_funding");
+        assert_eq!(masked["provisioning"]["fallback_code"], "timeout");
+        assert_eq!(masked["provisioning"]["payer"], "aa".repeat(32));
+        assert_eq!(
+            masked["provisioning"]["payer_public_key"],
+            "02".to_string() + &"bb".repeat(32)
+        );
+
+        // If the commitment lands on-chain while masked, live read adopts it immediately.
+        crate::test_support::install_backend(fake::backend(
+            FakeTree::default(),
+            FakeRegistry {
+                membership: Some(Some((MembershipState::Active, Some(5), 100))),
+                bounds: None,
+            },
+            FakePayer::default(),
+        ));
+        let adopted = get_membership_state_impl(imp.store(), &registry, &rid).unwrap();
+        assert_eq!(adopted["state"], "active", "got: {adopted}");
+        assert_eq!(adopted["leaf_index"], 5);
+
+        drop(pass);
+        sealed_store::store::publish(None);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
