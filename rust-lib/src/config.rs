@@ -5,6 +5,7 @@ use crate::delegated::DelegatedOptions;
 use crate::error::{ApiError, ErrorKind};
 use crate::registry_id::CanonicalRegistryId;
 use crate::util::lock;
+use crate::zone::ZonePeer;
 
 pub(crate) const DEFAULT_RATE_LIMIT: u64 = 100;
 
@@ -18,6 +19,8 @@ pub(crate) struct RegistryConfig {
     pub(crate) rate_limit: u64,
     #[serde(skip)]
     pub(crate) allocator: Option<DelegatedOptions>,
+    #[serde(skip)]
+    pub(crate) zone: Option<ZonePeer>,
 }
 
 pub(crate) struct ModuleConfig {
@@ -80,6 +83,13 @@ pub(crate) fn allocator_for(registry: &CanonicalRegistryId) -> Option<DelegatedO
         Some(configured) => configured.allocator.clone(),
         None => Some(DelegatedOptions::default_for(registry)),
     }
+}
+
+pub(crate) fn zone_peer_for(registry: &CanonicalRegistryId) -> Option<ZonePeer> {
+    lock(&CONFIG)
+        .as_ref()
+        .and_then(|c| c.per_registry.get(&registry.canonical))
+        .and_then(|c| c.zone.clone())
 }
 
 #[cfg(test)]

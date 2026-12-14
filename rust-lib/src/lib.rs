@@ -31,6 +31,7 @@ mod util;
 mod views;
 mod wallet_home;
 mod worker;
+mod zone;
 
 mod generated {
     #![allow(warnings)]
@@ -56,7 +57,7 @@ use proof_api::{
     generate_proof_impl, generate_proof_with, get_epoch_quota_impl, get_registry_parameters_impl,
     release_message_id_impl, validate_proof_impl, validate_proof_with, SignalArg,
 };
-use register::register_impl;
+use register::{prepare_impl, register_impl};
 use scope::{backend_of, parse_registry, records_for_registry};
 use sealed_store::store::Store;
 use zeroize::Zeroize;
@@ -194,6 +195,7 @@ fn start_impl(config_json: &str) -> Result<serde_json::Value, ApiError> {
         max_epoch_gap: u64,
         rate_limit: u64,
         allocation: Option<Option<DelegatedOptions>>,
+        zone: Option<zone::ZonePeer>,
     }
 
     let (mut registries, mut per_registry) = config::registries_snapshot();
@@ -209,6 +211,7 @@ fn start_impl(config_json: &str) -> Result<serde_json::Value, ApiError> {
                     max_epoch_gap,
                     rate_limit: default_rate,
                     allocation: default_allocation.clone(),
+                    zone: None,
                 }),
             };
             if let Some(entry) = entry {
@@ -220,6 +223,7 @@ fn start_impl(config_json: &str) -> Result<serde_json::Value, ApiError> {
                         max_epoch_gap: entry.max_epoch_gap,
                         rate_limit: entry.rate_limit,
                         allocator: allocator_on(&entry.allocation, &registry),
+                        zone: entry.zone,
                     },
                 );
                 if let Some((_, size)) = configured_registries
@@ -277,6 +281,10 @@ fn start_impl(config_json: &str) -> Result<serde_json::Value, ApiError> {
                         None => default_allocation.clone(),
                         stated => allocation_in(stated, &format!("registries[{raw}].allocator"))?,
                     };
+                    let zone = zone::ZonePeer::from_block(
+                        o.get("zone"),
+                        &format!("registries[{raw}].zone"),
+                    )?;
                     track(
                         raw,
                         Some(Entry {
@@ -284,6 +292,7 @@ fn start_impl(config_json: &str) -> Result<serde_json::Value, ApiError> {
                             max_epoch_gap: reg_max_gap,
                             rate_limit: positive("rate_limit").unwrap_or(default_rate),
                             allocation,
+                            zone,
                         }),
                     );
                 }
@@ -417,7 +426,7 @@ impl RlnModule for RlnModuleImpl {
                 &ctx.instance_persistence_path,
             ));
             if let Some(store) = sealed_store::store::current() {
-                if store.has_pending() {
+                if store.has_pending() || store.has_prepared() {
                     poller::ensure_running();
                 }
                 keychain::lazy_auto_unlock();
@@ -467,6 +476,14 @@ impl RlnModule for RlnModuleImpl {
         ))
     }
 
+    fn prepare_membership(&self, registry_id: String, rln_identifier_hex: String) -> String {
+        reply(prepare_impl(
+            self.store(),
+            &registry_id,
+            &rln_identifier_hex,
+        ))
+    }
+
     fn ensure_membership(&self, registry_id: String, options_json: String) -> String {
         reply(ensure_membership_impl(
             self.store(),
@@ -511,10 +528,10 @@ impl RlnModule for RlnModuleImpl {
                     "leaf_index must be non-negative",
                 ));
             }
-            Ok(backend
-                .tree
-                .merkle_proof(&registry, leaf_index as u64)?
-                .to_wire())
+            let proof = backend.tree.merkle_proof(&registry, leaf_index as u64)?;
+            proof.check(None)?;
+            let window = roots::holding(&registry, &proof.root, backend.tree)?;
+            Ok(proof.to_wire(&window))
         })())
     }
 
@@ -522,10 +539,8 @@ impl RlnModule for RlnModuleImpl {
         reply((|| {
             let registry = parse_registry(&registry_id)?;
             let backend = backend_of(&registry)?;
-            let roots: Vec<String> = backend
-                .tree
-                .valid_roots(&registry)?
-                .lifted()
+            roots::track(&registry);
+            let roots: Vec<String> = roots::refresh_with(&registry, backend.tree)?
                 .iter()
                 .map(|r| registry_id::bytes_to_hex(r))
                 .collect();

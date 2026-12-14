@@ -15,6 +15,9 @@ pub(crate) struct DelegatedOptions {
     pub(crate) auth_args: Option<String>,
     pub(crate) bootstrap_peers: Vec<String>,
     pub(crate) probe_first: bool,
+    /// The candidates of the `discover` just made, asked by `request` in place of a new
+    /// lookup. Never read from options: only a probe sets them.
+    pub(crate) candidates: Vec<serde_json::Value>,
 }
 
 const OPTION_PAIR_KEYS: (&str, &str) = ("allocator_peer_id", "allocator_multiaddr");
@@ -74,6 +77,14 @@ impl DelegatedOptions {
             auth_args: None,
             bootstrap_peers: allocator_networks::bootstrap_peers(registry),
             probe_first: true,
+            candidates: Vec::new(),
+        }
+    }
+
+    pub(crate) fn with_candidates(&self, candidates: Vec<serde_json::Value>) -> Self {
+        Self {
+            candidates,
+            ..self.clone()
         }
     }
 
@@ -148,6 +159,7 @@ impl DelegatedOptions {
             auth_args: text("auth_args")?,
             bootstrap_peers,
             probe_first: false,
+            candidates: Vec::new(),
         };
         validate_delegated(&d, BLOCK_PAIR_KEYS)
             .map_err(|e| ApiError::new(e.kind, format!("{what}: {}", e.message)))?;
@@ -182,6 +194,7 @@ impl DelegatedOptions {
             auth_args: flat_str_option(&mut opts, "auth_args"),
             bootstrap_peers: Vec::new(),
             probe_first: false,
+            candidates: Vec::new(),
         };
         validate_delegated(&d, OPTION_PAIR_KEYS)?;
         Ok(Some(d))
@@ -211,6 +224,9 @@ pub(crate) fn delegated_request_args(
         "identityCommitment": commitment_hex,
         "rate": rate_limit,
     });
+    if d.discover && !d.candidates.is_empty() {
+        args["candidates"] = d.candidates.clone().into();
+    }
     if !d.allocator_peer_id.is_empty() {
         args["allocatorPeerId"] = d.allocator_peer_id.as_str().into();
         args["allocatorMultiaddr"] = d.allocator_multiaddr.as_str().into();
@@ -249,6 +265,7 @@ mod tests {
             auth_args: None,
             bootstrap_peers: Vec::new(),
             probe_first: false,
+            candidates: Vec::new(),
         };
         let v: serde_json::Value =
             serde_json::from_str(&delegated_request_args(&d, "ab", 300, "cf")).unwrap();
@@ -258,6 +275,7 @@ mod tests {
             "authProvider",
             "authArgs",
             "bootstrapPeers",
+            "candidates",
         ] {
             assert!(
                 v.get(key).is_none(),
@@ -286,6 +304,27 @@ mod tests {
         let v: serde_json::Value =
             serde_json::from_str(&delegated_request_args(&d, "ab", 300, "cf")).unwrap();
         assert_eq!(v["authPayload"], "deadbeef", "got: {v}");
+    }
+
+    #[test]
+    fn a_probes_candidates_ride_along_only_with_discovery() {
+        let found = vec![serde_json::json!({ "peerId": "a", "addrs": ["/m"] })];
+        let on = crate::registry_id::parse(&format!("logos:testnet:{}", "ab".repeat(32))).unwrap();
+        let probed = DelegatedOptions::default_for(&on).with_candidates(found.clone());
+        let v: serde_json::Value =
+            serde_json::from_str(&delegated_request_args(&probed, "ab", 100, "cf")).unwrap();
+        assert_eq!(v["candidates"], serde_json::json!(found), "got: {v}");
+        assert_eq!(v["discover"], true, "got: {v}");
+
+        let configured = DelegatedOptions {
+            discover: false,
+            allocator_peer_id: "p".into(),
+            allocator_multiaddr: "/m".into(),
+            ..probed
+        };
+        let v: serde_json::Value =
+            serde_json::from_str(&delegated_request_args(&configured, "ab", 100, "cf")).unwrap();
+        assert!(v.get("candidates").is_none(), "got: {v}");
     }
 
     #[test]

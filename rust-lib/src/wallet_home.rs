@@ -32,7 +32,7 @@ pub(crate) fn provision_impl(options_json: &str) -> Result<serde_json::Value, Ap
             "seq_tx_poll_max_blocks": 15,
             "seq_poll_max_retries": 10,
             "seq_block_poll_max_amount": 100,
-            "gas_limit": 10_000_000,
+            "gas_limit": 2_000_000,
             "multi_sequencer_client_config": { "distribution_limit": 1, "calibration_limit": 3 },
         });
         let claim = home.join("wallet_config.json.claim");
@@ -144,7 +144,7 @@ mod tests {
                 "seq_tx_poll_max_blocks": 15,
                 "seq_poll_max_retries": 10,
                 "seq_block_poll_max_amount": 100,
-                "gas_limit": 10_000_000,
+                "gas_limit": 2_000_000,
                 "multi_sequencer_client_config": { "distribution_limit": 1, "calibration_limit": 3 },
             })
         );

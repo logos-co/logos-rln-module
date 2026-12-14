@@ -80,6 +80,21 @@ pub(crate) fn get_membership_state_impl(
     };
     let registry_state = pm.as_ref().map(|p| p.state);
     let merged = lifecycle::merge_state(Some(record), registry_state, now_unix());
+    // A pending membership the registry reports usable stays pending until
+    // the RLN zone has served a checked path for its leaf (the poller
+    // publishes that path, then confirms the record).
+    let leaf = pm
+        .as_ref()
+        .and_then(|p| p.leaf_index)
+        .or(record.cache.leaf_index);
+    let merged = if merged.is_usable()
+        && record.cache.state == MembershipState::Pending
+        && leaf.is_none_or(|l| crate::path_cache::hit(hash, l).is_none())
+    {
+        MembershipState::Pending
+    } else {
+        merged
+    };
 
     if merged != record.cache.state {
         let snapshot_state = record.cache.state;
@@ -135,6 +150,9 @@ pub(crate) fn get_membership_state_impl(
     );
     if let Some(now) = &now {
         view = view.with_failure(now.cache.failed_reason.as_deref(), now.cache.retryable);
+    }
+    if merged == MembershipState::Prepared && ensure::is_running(&registry.canonical) {
+        view = view.with_provisioning(provisioning_view(&registry.canonical));
     }
     ok_json(view)
 }
@@ -617,12 +635,16 @@ mod tests {
         );
         store.update_cache(&hash, |m| m.leaf_index = None).unwrap();
         let out = get_membership_state_impl(imp.store(), fresh, &rln_id_hex).unwrap();
-        assert_eq!(out["state"], serde_json::json!("active"), "got: {out}");
+        assert_eq!(
+            out["state"],
+            serde_json::json!("pending"),
+            "no leaf, so no zone path: still pending: {out}"
+        );
         assert_eq!(out["leaf_index"], serde_json::json!(0), "got: {out}");
         let rec = store.membership(&hash).unwrap();
         assert_eq!(
             (rec.cache.state, rec.cache.leaf_index),
-            (MembershipState::Active, None)
+            (MembershipState::Pending, None)
         );
         let err = generate_proof_impl(
             imp.store(),
@@ -631,8 +653,9 @@ mod tests {
             "aa",
             &now_unix().to_string(),
         )
-        .expect_err("no leaf, no proof");
-        assert!(err.message.contains("leaf_index"), "got: {}", err.message);
+        .expect_err("pending, no proof");
+        assert_eq!(err.kind, ErrorKind::NotReady, "got: {}", err.message);
+        assert!(err.message.contains("pending"), "got: {}", err.message);
 
         let known = "fakens:local:known";
         let (commitment_hex, secret_hex) = proof::generate_identity().expect("test identity");
@@ -650,6 +673,20 @@ mod tests {
             300,
         );
         let out = get_membership_state_impl(imp.store(), known, &rln_id_hex).unwrap();
+        assert_eq!(out["state"], serde_json::json!("pending"), "got: {out}");
+        assert_eq!(out["leaf_index"], serde_json::json!(7), "got: {out}");
+        crate::path_cache::set_path_for_test(
+            &hash,
+            vec!["00".repeat(32); proof::RLN_TREE_DEPTH],
+            vec![0u8; proof::RLN_TREE_DEPTH],
+            7,
+        );
+        let out = get_membership_state_impl(imp.store(), known, &rln_id_hex).unwrap();
+        assert_eq!(
+            out["state"],
+            serde_json::json!("active"),
+            "the zone served leaf 7: {out}"
+        );
         assert_eq!(out["leaf_index"], serde_json::json!(7), "got: {out}");
         let rec = store.membership(&hash).unwrap();
         assert_eq!(
@@ -790,6 +827,63 @@ mod tests {
             "no unlock required to select: {out}"
         );
         assert!(imp.get_memberships(registry).contains(&hash));
+
+        sealed_store::store::publish(None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn get_membership_state_live_reads_prepared_and_promotes_gifted_membership() {
+        use crate::provider::fake::{self, FakePayer, FakeRegistry, FakeTree};
+        let _serial = crate::lock(&TEST_GLOBAL_LOCK);
+        crate::worker::reset_for_test();
+        let dir =
+            std::env::temp_dir().join(format!("rln-ms-prepared-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (imp, store) = imp_with_store(dir.clone());
+        assert!(imp
+            .unlock_keystore("pw".into())
+            .contains(r#""unlocked":true"#));
+
+        let registry = "fakens:local:ms-prepared".to_string();
+        let rln_id = "cc".repeat(32);
+        let prep: serde_json::Value =
+            serde_json::from_str(&imp.prepare_membership(registry.clone(), String::new())).unwrap();
+        let hash = prep["membership_hash"].as_str().unwrap().to_string();
+
+        // Not yet on-chain: get_membership_state reports "prepared".
+        crate::test_support::install_backend(fake::backend(
+            FakeTree::default(),
+            FakeRegistry {
+                membership: Some(None),
+                bounds: None,
+            },
+            FakePayer::default(),
+        ));
+        let before: serde_json::Value =
+            serde_json::from_str(&imp.get_membership_state(registry.clone(), rln_id.clone()))
+                .unwrap();
+        assert_eq!(before["state"], "prepared");
+        assert_eq!(before["membership_hash"], hash);
+
+        // Gifted externally on-chain: get_membership_state promotes Prepared -> Active immediately.
+        crate::test_support::install_backend(fake::backend(
+            FakeTree::default(),
+            FakeRegistry {
+                membership: Some(Some((MembershipState::Active, Some(11), 600))),
+                bounds: None,
+            },
+            FakePayer::default(),
+        ));
+        let after: serde_json::Value =
+            serde_json::from_str(&imp.get_membership_state(registry, rln_id)).unwrap();
+        assert_eq!(after["state"], "active");
+        assert_eq!(after["membership_hash"], hash);
+        assert_eq!(after["leaf_index"], 11);
+        assert_eq!(after["rate_limit"], 600);
+        let rec = store.membership(&hash).unwrap();
+        assert_eq!(rec.cache.state, MembershipState::Active);
+        assert_eq!(rec.cache.leaf_index, Some(11));
 
         sealed_store::store::publish(None);
         let _ = std::fs::remove_dir_all(&dir);

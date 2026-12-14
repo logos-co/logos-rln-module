@@ -11,12 +11,15 @@ proofs on behalf of consuming services. Every call is scoped by a
 Identity credentials are generated inside the module at `register`,
 persisted encrypted, and used only inside `generate_proof` — the identity
 secret never crosses the module boundary. Proof crypto is zerokit `rln`
-(stateless) in-crate; the lez-rln registry provider (the `logos` CAIP-10
-namespace) stays a wire client of the lez module
+(stateless, its built-in depth-20 circuit) in-crate; the lez-rln registry
+provider (the `logos` CAIP-10 namespace) stays a wire client of the lez module
 [`logos-rln-lez-module`](https://github.com/logos-co/logos-rln-lez-module) for chain access (PDA
-derivation, clock reads, tx submission, Merkle proofs, valid roots), and
-delegated registration drives `membership_allocation_client_module` with the module's own
-commitment. No rln-layouts / risc0 dependencies.
+derivation, chain time, tx submission, membership state). The registry keeps no
+Merkle tree (RLN 0.5): its RLN zone builds the depth-20 tree from the registry's
+events, and the module reads the valid roots and its own Merkle path from a zone
+service (`/logos/rln/zone-query/1.0.0`) through `membership_allocation_client_module`,
+which also carries delegated registration with the module's own commitment. No
+rln-layouts / risc0 dependencies.
 
 A host names registries and nothing else: provisioning asks the registry network's membership
 allocators first (discovery, auth vector `peer-any`) and pays for the registration itself when none
@@ -68,16 +71,31 @@ budgets, option keys — is [`docs/wire-binding.md`](docs/wire-binding.md).
   the module links it, and a C/Nim consumer links its `staticlib` + header
   to pre-hash for the `_prehashed` methods. `nix build .#rln-signal`.
 - `rust-lib/deps/rln_lez_module.lidl` — hand-maintained dependency
-  contract (the consumed subset of the lez module's wire), wired via
+  contract (the consumed subset of the lez module's wire, 7.0.0), wired via
   `dependency_overrides`; `tools/check-dep-lidl.sh` compares it with the
-  lez module's own contract.
+  lez module's own contract. `rust-lib/deps/membership_allocation_client_module.lidl`
+  is a verbatim copy of the allocation client's generated contract (0.4.0),
+  which the same script diffs.
 - `rust-lib/src/lib.rs` — module impl: dispatch glue, error envelope,
   register/proof orchestration, start/stop lifecycle.
-- `rust-lib/src/proof.rs` — the RLN proof engine over zerokit (stateless):
-  in-module identity generation, witness assembly, generate/verify, the
-  canonical `RateLimitProof` serialization, and the frozen interop vectors.
+- `rust-lib/src/proof.rs` — the RLN proof engine over zerokit (stateless,
+  zerokit's built-in depth-20 graph and zkey): in-module identity generation,
+  witness assembly, generate/verify, the canonical `RateLimitProof`
+  serialization, the frozen interop vectors, and the Poseidon helpers a zone
+  path is checked with (`rate_commitment`, `merkle_root`).
   It keeps one in-memory partial proof per membership so a repeat proof only
-  runs `finish_proof`.
+  runs `finish_proof`. Proving at depth 20 takes about 0.25 s in a release
+  build on an Apple-silicon Mac (0.17 s partial + 0.09 s finish; a cached
+  partial leaves the finish); `proof::tests::proving_time_at_depth_20`
+  measures it.
+- `rust-lib/src/zone.rs` — the `logos` namespace's tree source: the
+  allocation client's `zone_roots` and `zone_merkle_proof`, sent the
+  registry's config account, its bootstrap peers and the zone service
+  `start()` named for it, and their refusals (`not_ready`,
+  `unknown_membership` → `not_ready`; `no_provider` → `provider_failure`).
+- `rust-lib/src/tree.rs` — the zone's roots and paths, and the path check:
+  20 levels, bits spelling the leaf index, the membership's own leaf, the
+  Poseidon hash to the root.
 - `rust-lib/src/rate_limit.rs` — epoch derivation + per-(rln_identifier,
   epoch) `message_id` allocation. The store fsync-durably persists an
   allocation BEFORE the proof is returned, and keeps a persisted MONOTONE
@@ -85,10 +103,13 @@ budgets, option keys — is [`docs/wire-binding.md`](docs/wire-binding.md).
   nor a reconfigured `max_epoch_gap`/`epoch_size_sec` can reissue a spent
   slot (reuse would leak the identity secret via the Shamir shares) — the
   allocator answers `permanent` instead.
-- `rust-lib/src/roots.rs` — the valid-root window: a background-refreshed
-  per-registry cache (10s tick; >60s-stale = cold) that `validate_proof`
-  serves from with no registry access on the hot path; cold = `not_ready`,
-  never a false reject.
+- `rust-lib/src/roots.rs` — the valid-root window: the zone's newest 5
+  valid roots, cut after the newest root whose batch removed a leaf (that
+  root stays, older ones are invalid). A background-refreshed per-registry
+  cache (10s tick; >60s-stale, a zone answering `not_ready` or one with no
+  valid root = cold) that `validate_proof` serves from with no zone access on
+  the hot path; cold = `not_ready`, never a false reject. A path's root must
+  be in it (after one refresh) before the path is cached or used.
 - `rust-lib/src/registry_id.rs` — CAIP-10 parse/canonicalize +
   `membership_hash` (the spec's SHA256 construction; frozen test vector).
 - `rust-lib/src/sealed_store/` — the keystore: Argon2id → HKDF sub-keys →
@@ -107,7 +128,8 @@ budgets, option keys — is [`docs/wire-binding.md`](docs/wire-binding.md).
   async submission), plus the generated allocation client
   for delegated registration (`membership_allocation_client_module.request` driven with the
   module-generated commitment and the caller's auth-vector selection; the
-  vector's producer module binds the auth payload to that commitment).
+  vector's producer module binds the auth payload to that commitment) and for
+  zone queries (`zone_query`, which `zone.rs` drives).
   Every registry call first passes the network gate (`ensure_network`): the
   `logos` id's reference goes to the lez module's `use_network`,
   which binds an unconfigured wallet to that network from its
@@ -115,11 +137,13 @@ budgets, option keys — is [`docs/wire-binding.md`](docs/wire-binding.md).
   (`select_networks`), and a registry on another network is refused
   `unknown_registry`.
 - `rust-lib/src/poller.rs` — confirmation + lifecycle poller: 15s-tick
-  detached thread; pending→active with authoritative leaf/rate re-read, or
-  pending→failed past the 300s window; 60s non-terminal state refresh with
+  detached thread; pending→active with authoritative leaf/rate re-read once
+  the zone serves a checked path for that leaf (until then the record stays
+  pending with the leaf recorded), or pending→failed past the 300s window
+  when the registry does not hold it; 60s non-terminal state refresh with
   erased inference. That same 60s pass also refreshes each usable
   membership's Merkle proof path into `path_cache.rs`, so `generate_proof`
-  normally serves it with zero registry I/O. Before publishing a refreshed
+  normally serves it with zero zone I/O. Before publishing a refreshed
   path it rebuilds that membership's cached partial proof.
 - `rust-lib/src/select.rs` — spec `select()`: active/grace_period
   candidates only, by_hash / highest_rate_limit / round_robin (rotation
@@ -198,21 +222,32 @@ budgets, option keys — is [`docs/wire-binding.md`](docs/wire-binding.md).
   keystore by moving it, never by copying. `budget_exhausted` when the
   epoch's `rate_limit` slots are gone.
 - **Verification is hot-path-only.** `validate_proof` reads the locally
-  maintained valid-root window and performs zero registry calls; a cold or
-  stale window answers `not_ready` rather than serving a false reject.
+  maintained valid-root window and performs zero registry or zone calls; a
+  cold or stale window answers `not_ready` rather than serving a false reject.
   `start` warms the windows of its configured registries. A warm window
   missing the proof's root answers `invalid` and nudges the background
-  refresher (rate-limited) for one immediate refresh, so a just-published
-  root resolves on the caller's retry; `generate_proof`'s Merkle snapshot
-  also feeds its `valid_roots` into the window.
+  refresher (at most once per 2 s) for one immediate refresh, so a
+  just-published root resolves on the caller's retry.
+- **A zone path is checked before use.** The zone service and the allocation
+  client check a path's shape only. This module uses or caches it only when
+  it has 20 levels, its bits spell the leaf index, its leaf is the
+  membership's own `poseidon(id_commitment, rate_limit)`, it hashes to its
+  root, and that root is in the window.
+- **Depth 20, new registries.** A proof from a 0.20.x node (depth 10 lifted to
+  20 through a padded path) does not verify here, nor the reverse; RLN 0.5
+  runs on new registries, so the two populations do not meet.
 - **Wire conventions.** Every reply is a compact JSON object (alphabetical
   keys); failures are `{"error":{"class":…,"kind":…,"message":…}}` —
   switch on `class`, log `kind`. The lez module's `""`-on-error
   convention is NOT used here.
 - **Provisional leaf_index.** `register` returns the provider's pre-submit
-  estimate; the authoritative value is re-read from the registry at the
-  pending→active transition (spec MUST). Consumers needing the leaf for
-  proofs should read it after the membership reports `active`.
+  estimate (or the allocation grant's); the authoritative value is
+  `rln_lez_module.get_membership`'s, the membership's own leaf, re-read at
+  the pending→active transition (spec MUST). That transition waits until the
+  zone serves a checked path for the leaf, so a membership reports `pending`
+  and `generate_proof` answers `not_ready` until its batch is adopted.
+  Consumers needing the leaf for proofs should read it after the membership
+  reports `active`.
 
 ## Staged sources (not committed)
 
@@ -247,9 +282,12 @@ Covers: CAIP-10 canonicalization vectors, the frozen membership_hash
 vector, the sealed-store adversarial matrix (seal/unseal + AAD tamper,
 counter tamper/splice/deletion, crash-window and concurrency storms,
 persist-failure waste-not-reissue), the canonical-encoding golden vectors,
-the merged-state matrix, and the empty-store verifier flow. Tests derive
-keys with reduced Argon2id parameters, so the suite runs in under two
-minutes.
+the merged-state matrix, the empty-store verifier flow, and the zone path:
+the window cut at a removal, the path checks, pending until the zone serves
+the leaf, and depth-20 proofs against a tree built in the test
+(`test_support::TestTree`; the zone is faked as the allocation client's
+replies). Tests derive keys with reduced Argon2id parameters, so the suite
+runs in under two minutes.
 
 ### End-to-end registration
 

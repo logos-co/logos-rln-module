@@ -12,7 +12,9 @@ use crate::proof;
 use crate::proof_api::proof_error;
 use crate::provider;
 use crate::registry_id;
-use crate::scope::{backend_of, parse_scope, records_for_registry, scope_matches};
+use crate::scope::{
+    backend_of, parse_hex32, parse_registry, parse_scope, records_for_registry, scope_matches,
+};
 use crate::sealed_store::{self, store::Store};
 use crate::util::{lock, now_unix};
 use crate::views;
@@ -508,7 +510,22 @@ pub(crate) fn register_impl(
     )
 }
 
-fn reusable_delegated_record(
+fn prepared_record(
+    records: &[Arc<MembershipRecord>],
+    rln_id_hex: &str,
+) -> Option<Arc<MembershipRecord>> {
+    records
+        .iter()
+        .filter(|r| {
+            !r.quarantined
+                && r.identity.rln_identifier == rln_id_hex
+                && r.cache.state == MembershipState::Prepared
+        })
+        .max_by_key(|r| r.identity.submitted_at)
+        .map(Arc::clone)
+}
+
+fn reusable_failed_record(
     records: &[Arc<MembershipRecord>],
     rln_id_hex: &str,
 ) -> Option<Arc<MembershipRecord>> {
@@ -526,6 +543,76 @@ fn reusable_delegated_record(
         })
         .max_by_key(|r| r.identity.submitted_at)
         .map(Arc::clone)
+}
+
+pub(crate) fn prepare_impl(
+    store: Result<Arc<Store>, ApiError>,
+    registry_id_raw: &str,
+    rln_identifier_hex: &str,
+) -> Result<serde_json::Value, ApiError> {
+    let registry = parse_registry(registry_id_raw)?;
+    let rln_id_hex = if rln_identifier_hex.trim().is_empty() {
+        String::new()
+    } else {
+        let (_, hex) = parse_hex32("rln_identifier", rln_identifier_hex)?;
+        hex
+    };
+    prepare_scoped(store, &registry, &rln_id_hex)
+}
+
+pub(crate) fn prepare_scoped(
+    store: Result<Arc<Store>, ApiError>,
+    registry: &registry_id::CanonicalRegistryId,
+    rln_id_hex: &str,
+) -> Result<serde_json::Value, ApiError> {
+    let _claim = RegisterClaim::take(&registry.canonical, rln_id_hex)?;
+    let store = store?;
+    let records = records_for_registry(&store, registry);
+
+    if let Some(rec) = records.iter().find(|r| {
+        !r.quarantined && r.cache.state.is_live() && r.identity.rln_identifier == rln_id_hex
+    }) {
+        return Ok(views::public_membership(&rec.hash, rec, false, false, false));
+    }
+    if let Some(rec) = prepared_record(&records, rln_id_hex) {
+        poller::ensure_running();
+        return Ok(views::public_membership(&rec.hash, &rec, false, false, false));
+    }
+    if let Some(rec) = reusable_failed_record(&records, rln_id_hex) {
+        poller::ensure_running();
+        return Ok(views::public_membership(&rec.hash, &rec, false, false, false));
+    }
+    if !store.is_unlocked() {
+        return Err(ApiError::new(
+            ErrorKind::Locked,
+            "unlock_keystore before preparing a membership",
+        ));
+    }
+
+    let (commitment_hex, secret_hash_hex) = proof::generate_identity().map_err(proof_error)?;
+    let credential = StoredCredential {
+        identity_commitment: commitment_hex.clone(),
+        identity_secret_hash: secret_hash_hex,
+        registry_id: registry.canonical.clone(),
+    };
+    let commitment = registry_id::hex_to_bytes32(&commitment_hex)
+        .ok_or_else(|| ApiError::internal("generated commitment is not 32 bytes"))?;
+    let hash = registry_id::membership_hash(&registry.canonical, &commitment);
+    let identity = sealed_store::format::IdentityBlock {
+        registry_id: registry.canonical.clone(),
+        rln_identifier: rln_id_hex.to_string(),
+        identity_commitment: commitment_hex,
+        submitted_at: now_unix(),
+    };
+    store.insert_prepared(&hash, identity, &credential)?;
+    poller::ensure_running();
+
+    let record = store
+        .membership(&hash)
+        .ok_or_else(|| ApiError::internal("prepared record vanished after insert"))?;
+    Ok(views::public_membership(
+        &hash, &record, false, false, false,
+    ))
 }
 
 pub(crate) fn register_scoped(
@@ -591,9 +678,9 @@ pub(crate) fn register_scoped(
         Err(e) => eprintln!("register: bounds pre-check skipped: {}", e.message),
     }
 
-    let (hash, commitment_hex) = match delegated
-        .and_then(|_| reusable_delegated_record(&records, rln_id_hex))
-    {
+    let reusable = prepared_record(&records, rln_id_hex)
+        .or_else(|| reusable_failed_record(&records, rln_id_hex));
+    let (hash, commitment_hex) = match reusable {
         Some(existing) => {
             if !store.is_unlocked() {
                 return Err(ApiError::new(
@@ -601,14 +688,24 @@ pub(crate) fn register_scoped(
                     "unlock_keystore before registering",
                 ));
             }
-            let deadline = delegated_confirm_deadline(now_unix());
-            store.update_cache(&existing.hash, |m| {
+            let deadline = if delegated.is_some() {
+                delegated_confirm_deadline(now_unix())
+            } else {
+                now_unix().saturating_add(lifecycle::CONFIRMATION_WINDOW_SECS)
+            };
+            let prior = store.update_cache(&existing.hash, |m| {
                 m.state = MembershipState::Pending;
                 m.rate_limit = Some(rate_limit);
                 m.failed_reason = None;
                 m.retryable = None;
                 m.confirm_deadline = Some(deadline);
             })?;
+            lifecycle::emit_transition(
+                &existing.hash,
+                &existing,
+                prior,
+                MembershipState::Pending,
+            );
             (
                 existing.hash.clone(),
                 existing.identity.identity_commitment.clone(),
@@ -1655,6 +1752,172 @@ mod tests {
             store.records_for(&parsed.canonical).is_empty(),
             "fail-closed UnknownRegistry must not mint or insert a credential"
         );
+
+        sealed_store::store::publish(None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn prepare_membership_is_idempotent_across_calls_and_restarts() {
+        let _serial = crate::lock(&TEST_GLOBAL_LOCK);
+        crate::worker::reset_for_test();
+        let dir =
+            std::env::temp_dir().join(format!("rln-prepare-idempotent-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (imp, store) = imp_with_store(dir.clone());
+        let registry = "fakens:local:prepare-reg".to_string();
+
+        // Locked keystore must fail cleanly.
+        let locked_out = imp.prepare_membership(registry.clone(), String::new());
+        assert!(
+            locked_out.contains(r#""kind":"locked""#),
+            "locked keystore should refuse prepare: {locked_out}"
+        );
+
+        assert!(imp
+            .unlock_keystore("pw".into())
+            .contains(r#""unlocked":true"#));
+
+        // Invalid non-empty rln_identifier is rejected.
+        let bad_scope = imp.prepare_membership(registry.clone(), "not-hex32".into());
+        assert!(
+            bad_scope.contains(r#""kind":"invalid_argument""#),
+            "bad rln_identifier must be invalid_argument: {bad_scope}"
+        );
+
+        // First registry-wide prepare mints one Prepared record with no confirm_deadline.
+        let first: serde_json::Value =
+            serde_json::from_str(&imp.prepare_membership(registry.clone(), String::new())).unwrap();
+        assert_eq!(first["state"], "prepared");
+        let commitment = first["credential"]["identity_commitment"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let hash = first["membership_hash"].as_str().unwrap().to_string();
+        assert_eq!(commitment.len(), 64);
+        assert!(first.get("rln_identifier").is_none());
+        let rec = store.membership(&hash).unwrap();
+        assert_eq!(rec.cache.state, MembershipState::Prepared);
+        assert!(rec.cache.confirm_deadline.is_none());
+        assert_eq!(store.records_for(&registry).len(), 1);
+
+        // Second call is idempotent and returns the exact same commitment & hash.
+        let second: serde_json::Value =
+            serde_json::from_str(&imp.prepare_membership(registry.clone(), String::new())).unwrap();
+        assert_eq!(second["credential"]["identity_commitment"], commitment);
+        assert_eq!(second["membership_hash"], hash);
+        assert_eq!(store.records_for(&registry).len(), 1);
+
+        // Scoped prepare creates an independent Prepared identity for that scope.
+        let scope = "ab".repeat(32);
+        let scoped1: serde_json::Value =
+            serde_json::from_str(&imp.prepare_membership(registry.clone(), scope.clone())).unwrap();
+        assert_eq!(scoped1["state"], "prepared");
+        assert_eq!(scoped1["rln_identifier"], scope);
+        assert_ne!(scoped1["membership_hash"], hash);
+        let scoped2: serde_json::Value =
+            serde_json::from_str(&imp.prepare_membership(registry.clone(), scope.clone())).unwrap();
+        assert_eq!(scoped2["membership_hash"], scoped1["membership_hash"]);
+        assert_eq!(store.records_for(&registry).len(), 2);
+
+        // Simulate restart: stop workers, close, and reopen store from the same directory.
+        crate::worker::stop();
+        drop(store);
+        drop(imp);
+        sealed_store::store::publish(None);
+        crate::worker::reset_for_test();
+        let (imp2, store2) = imp_with_store(dir.clone());
+        assert!(imp2
+            .unlock_keystore("pw".into())
+            .contains(r#""unlocked":true"#));
+        assert!(store2.has_prepared());
+        let after_restart: serde_json::Value =
+            serde_json::from_str(&imp2.prepare_membership(registry.clone(), String::new()))
+                .unwrap();
+        assert_eq!(
+            after_restart["credential"]["identity_commitment"],
+            commitment
+        );
+        assert_eq!(after_restart["membership_hash"], hash);
+        assert_eq!(store2.records_for(&registry).len(), 2);
+
+        sealed_store::store::publish(None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn v1_sealed_store_backwards_compatible_with_prepared_records() {
+        let _serial = crate::lock(&TEST_GLOBAL_LOCK);
+        crate::worker::reset_for_test();
+        let dir =
+            std::env::temp_dir().join(format!("rln-v1-compat-prepared-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (imp, store) = imp_with_store(dir.clone());
+        assert!(imp
+            .unlock_keystore("pw".into())
+            .contains(r#""unlocked":true"#));
+
+        // Seed a classic v1 Active record first.
+        let reg_v1 = "fakens:local:v1-existing".to_string();
+        let v1_commitment = [0x22u8; 32];
+        let v1_hash = registry_id::membership_hash(&reg_v1, &v1_commitment);
+        seed_membership(
+            &store,
+            &v1_hash,
+            &reg_v1,
+            &registry_id::bytes_to_hex(&v1_commitment),
+            "",
+            &"33".repeat(32),
+            MembershipState::Active,
+            4,
+            100,
+        );
+        let sealed_json: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(dir.join(sealed_store::format::SEALED_FILE)).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(sealed_json["version"], 1);
+
+        // Reopen existing v1 store and add a Prepared record alongside it.
+        crate::worker::stop();
+        drop(store);
+        drop(imp);
+        sealed_store::store::publish(None);
+        crate::worker::reset_for_test();
+        let (imp2, store2) = imp_with_store(dir.clone());
+        assert!(imp2
+            .unlock_keystore("pw".into())
+            .contains(r#""unlocked":true"#));
+        let reg_new = "fakens:local:v1-prepared".to_string();
+        let prep: serde_json::Value =
+            serde_json::from_str(&imp2.prepare_membership(reg_new.clone(), String::new())).unwrap();
+        assert_eq!(prep["state"], "prepared");
+        let prep_hash = prep["membership_hash"].as_str().unwrap().to_string();
+
+        // Format stays v1 and both records reload cleanly across another restart.
+        let sealed_after: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(dir.join(sealed_store::format::SEALED_FILE)).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(sealed_after["version"], 1);
+
+        crate::worker::stop();
+        drop(store2);
+        drop(imp2);
+        sealed_store::store::publish(None);
+        crate::worker::reset_for_test();
+        let (imp3, store3) = imp_with_store(dir.clone());
+        assert!(imp3
+            .unlock_keystore("pw".into())
+            .contains(r#""unlocked":true"#));
+        let existing = store3.membership(&v1_hash).unwrap();
+        assert_eq!(existing.cache.state, MembershipState::Active);
+        assert_eq!(existing.cache.leaf_index, Some(4));
+        assert!(store3.unseal_credential(&v1_hash).is_ok());
+
+        let prepared = store3.membership(&prep_hash).unwrap();
+        assert_eq!(prepared.cache.state, MembershipState::Prepared);
+        assert!(store3.unseal_credential(&prep_hash).is_ok());
 
         sealed_store::store::publish(None);
         let _ = std::fs::remove_dir_all(&dir);

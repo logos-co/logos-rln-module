@@ -420,6 +420,42 @@ impl Store {
         credential: &StoredCredential,
         rate_limit: u64,
     ) -> Result<(), ApiError> {
+        self.insert_with_cache(
+            hash,
+            identity,
+            credential,
+            CacheState {
+                state: MembershipState::Pending,
+                rate_limit: Some(rate_limit),
+                ..CacheState::default()
+            },
+        )
+    }
+
+    pub fn insert_prepared(
+        &self,
+        hash: &str,
+        identity: IdentityBlock,
+        credential: &StoredCredential,
+    ) -> Result<(), ApiError> {
+        self.insert_with_cache(
+            hash,
+            identity,
+            credential,
+            CacheState {
+                state: MembershipState::Prepared,
+                ..CacheState::default()
+            },
+        )
+    }
+
+    fn insert_with_cache(
+        &self,
+        hash: &str,
+        identity: IdentityBlock,
+        credential: &StoredCredential,
+        initial_cache: CacheState,
+    ) -> Result<(), ApiError> {
         let mut guard = crate::util::lock(&self.write);
         let inner = &mut *guard;
         ensure_open(inner)?;
@@ -461,14 +497,7 @@ impl Store {
         };
         write_allocations(&self.dir, inner)?;
 
-        let prev_cache = inner.cache.insert(
-            hash.to_string(),
-            CacheState {
-                state: MembershipState::Pending,
-                rate_limit: Some(rate_limit),
-                ..CacheState::default()
-            },
-        );
+        let prev_cache = inner.cache.insert(hash.to_string(), initial_cache);
         write_cache(&self.dir, inner)?;
 
         let Some(session) = inner.session.as_ref() else {
@@ -591,6 +620,22 @@ impl Store {
             .records
             .values()
             .any(|r| awaits_confirmation(r))
+    }
+
+    pub fn prepared_records(&self) -> Vec<Arc<MembershipRecord>> {
+        self.snapshot_arc()
+            .records
+            .values()
+            .filter(|r| !r.quarantined && r.cache.state == MembershipState::Prepared)
+            .map(Arc::clone)
+            .collect()
+    }
+
+    pub fn has_prepared(&self) -> bool {
+        self.snapshot_arc()
+            .records
+            .values()
+            .any(|r| !r.quarantined && r.cache.state == MembershipState::Prepared)
     }
 
     pub fn refreshable_records(&self) -> Vec<Arc<MembershipRecord>> {

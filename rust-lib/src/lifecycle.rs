@@ -8,6 +8,7 @@ use zeroize::{Zeroize, ZeroizeOnDrop};
 #[serde(rename_all = "snake_case")]
 pub(crate) enum MembershipState {
     Unknown,
+    Prepared,
     Pending,
     Failed,
     Active,

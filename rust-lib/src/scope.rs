@@ -103,7 +103,9 @@ pub(crate) fn resolve_scope_state<'a>(
             0 => {
                 let latest = rank
                     .iter()
+                    .filter(|r| r.cache.state == crate::lifecycle::MembershipState::Prepared)
                     .max_by_key(|r| r.identity.submitted_at)
+                    .or_else(|| rank.iter().max_by_key(|r| r.identity.submitted_at))
                     .expect("invariant: an empty rank is skipped above");
                 ScopeState::One(latest)
             }

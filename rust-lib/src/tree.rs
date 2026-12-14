@@ -1,38 +1,41 @@
 use serde_json::Value;
 
 use crate::error::{ApiError, ErrorKind};
-use crate::proof::{depth_bridge, RLN_TREE_DEPTH};
+use crate::proof::{self, RLN_TREE_DEPTH};
 use crate::registry_id::{bytes_to_hex, hex_to_bytes32, CanonicalRegistryId};
 
+/// A valid root of a registry's tree as the RLN zone serves it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ZoneRoot {
+    pub root: [u8; 32],
+    /// The batch that produced this root removed a leaf: every older root is
+    /// invalid, this one stays valid.
+    pub has_removal: bool,
+}
+
+/// One leaf's Merkle path as the RLN zone serves it. The zone and the
+/// allocation client check its shape only; `check` is the hash check.
 pub(crate) struct MerkleProof {
     pub leaf_index: u64,
+    /// The zone's `rate_commitment`: `poseidon(id_commitment, rate_limit)`.
     pub leaf: [u8; 32],
     pub root: [u8; 32],
+    /// Leaf level first.
     pub path_elements: Vec<[u8; 32]>,
+    /// Leaf level first; bit i is bit i of `leaf_index` (1: the node is a right child).
     pub path_indices: Vec<u8>,
-    pub valid_roots: Option<Vec<[u8; 32]>>,
-}
-
-pub(crate) struct RootSet {
-    pub depth: usize,
-    pub roots: Vec<[u8; 32]>,
-}
-
-pub(crate) struct Witness {
-    pub path_elements_hex: Vec<String>,
-    pub path_indices: Vec<u8>,
-    pub root: [u8; 32],
-    pub window: Option<Vec<[u8; 32]>>,
 }
 
 pub(crate) trait TreeSource: Send + Sync {
+    /// The registry's newest valid roots, newest first.
+    fn roots(&self, registry: &CanonicalRegistryId) -> Result<Vec<ZoneRoot>, ApiError>;
+
+    /// The path of `leaf_index` at one of the registry's newest valid roots.
     fn merkle_proof(
         &self,
         registry: &CanonicalRegistryId,
         leaf_index: u64,
     ) -> Result<MerkleProof, ApiError>;
-
-    fn valid_roots(&self, registry: &CanonicalRegistryId) -> Result<RootSet, ApiError>;
 }
 
 fn fault(what: impl Into<String>) -> ApiError {
@@ -53,252 +56,264 @@ fn hex32_array(v: Option<&Value>, what: &str) -> Result<Vec<[u8; 32]>, ApiError>
         .collect()
 }
 
-fn lift_root(root: &[u8; 32], depth: usize) -> [u8; 32] {
-    let folded = depth_bridge::fold_root(&bytes_to_hex(root), depth);
-    hex_to_bytes32(&folded).unwrap_or(*root)
+/// The zone's `roots` array: `[{root, to_lez_block_id, has_removal}]`, newest first.
+pub(crate) fn roots_from_zone_json(v: &Value) -> Result<Vec<ZoneRoot>, ApiError> {
+    v.get("roots")
+        .and_then(Value::as_array)
+        .ok_or_else(|| fault("zone roots reply has no roots array"))?
+        .iter()
+        .map(|r| {
+            Ok(ZoneRoot {
+                root: hex32(r.get("root"), "zone root")?,
+                has_removal: r
+                    .get("has_removal")
+                    .and_then(Value::as_bool)
+                    .ok_or_else(|| fault("zone root has no has_removal flag"))?,
+            })
+        })
+        .collect()
 }
 
 impl MerkleProof {
-    pub(crate) fn from_provider_json(v: &Value) -> Result<Self, ApiError> {
+    /// The zone's proof object `{root, to_lez_block_id, rate_commitment,
+    /// path_elements, identity_path_index}` for the leaf that was asked.
+    pub(crate) fn from_zone_json(v: &Value, leaf_index: u64) -> Result<Self, ApiError> {
         let o = v
             .as_object()
-            .ok_or_else(|| fault("merkle proof reply is not an object"))?;
-        let path_elements = hex32_array(o.get("path_elements"), "merkle proof path_elements")?;
-        let depth = path_elements.len();
-        if depth == 0 || depth > RLN_TREE_DEPTH {
-            return Err(fault(format!(
-                "merkle proof has an impossible depth {depth}"
-            )));
-        }
-        let path_indices: Vec<u8> = o
-            .get("path_indices")
+            .ok_or_else(|| fault("zone proof is not an object"))?;
+        let path_indices = o
+            .get("identity_path_index")
             .and_then(Value::as_array)
-            .ok_or_else(|| fault("merkle proof path_indices is not an array"))?
+            .ok_or_else(|| fault("zone proof identity_path_index is not an array"))?
             .iter()
             .map(|i| match i.as_u64() {
                 Some(b @ (0 | 1)) => Ok(b as u8),
                 _ => Err(fault(
-                    "merkle proof path_indices holds a value other than 0 or 1",
+                    "zone proof identity_path_index holds a value other than 0 or 1",
                 )),
             })
             .collect::<Result<_, _>>()?;
-        if path_indices.len() != depth {
-            return Err(fault(
-                "merkle proof path_indices and path_elements differ in length",
-            ));
-        }
-        if let Some(declared) = o.get("depth") {
-            if declared.as_u64() != Some(depth as u64) {
-                return Err(fault(format!(
-                    "merkle proof declares depth {declared} over a {depth}-element path"
-                )));
-            }
-        }
-        let leaf_index = o
-            .get("leaf_index")
-            .and_then(Value::as_u64)
-            .ok_or_else(|| fault("merkle proof has no leaf_index"))?;
-        let valid_roots = match o.get("valid_roots") {
-            None => None,
-            Some(r) => Some(hex32_array(Some(r), "merkle proof valid_roots")?),
-        };
         Ok(MerkleProof {
             leaf_index,
-            leaf: hex32(o.get("leaf"), "merkle proof leaf")?,
-            root: hex32(o.get("root"), "merkle proof root")?,
-            path_elements,
+            leaf: hex32(o.get("rate_commitment"), "zone proof rate_commitment")?,
+            root: hex32(o.get("root"), "zone proof root")?,
+            path_elements: hex32_array(o.get("path_elements"), "zone proof path_elements")?,
             path_indices,
-            valid_roots,
         })
     }
 
-    pub(crate) fn to_wire(&self) -> Value {
-        let hexes = |v: &[[u8; 32]]| v.iter().map(|e| bytes_to_hex(e)).collect::<Value>();
-        let mut o = serde_json::Map::new();
-        o.insert("depth".into(), Value::from(self.path_elements.len()));
-        o.insert("leaf".into(), Value::from(bytes_to_hex(&self.leaf)));
-        o.insert("leaf_index".into(), Value::from(self.leaf_index));
-        o.insert("path_elements".into(), hexes(&self.path_elements));
-        o.insert("path_indices".into(), Value::from(&self.path_indices[..]));
-        o.insert("root".into(), Value::from(bytes_to_hex(&self.root)));
-        if let Some(roots) = &self.valid_roots {
-            o.insert("valid_roots".into(), hexes(roots));
-        }
-        Value::Object(o)
-    }
-
-    pub(crate) fn lifted(&self) -> Witness {
-        let depth = self.path_elements.len();
-        let mut path_elements_hex: Vec<String> =
-            self.path_elements.iter().map(|e| bytes_to_hex(e)).collect();
-        let mut path_indices = self.path_indices.clone();
-        depth_bridge::pad_path(&mut path_elements_hex, &mut path_indices, depth);
-        Witness {
-            path_elements_hex,
-            path_indices,
-            root: lift_root(&self.root, depth),
-            window: self
-                .valid_roots
-                .as_ref()
-                .map(|roots| roots.iter().map(|r| lift_root(r, depth)).collect()),
-        }
-    }
-}
-
-impl RootSet {
-    pub(crate) fn from_provider_json(v: &Value) -> Result<Self, ApiError> {
-        let o = v
-            .as_object()
-            .ok_or_else(|| fault("roots reply is not an object"))?;
-        let depth = o
-            .get("depth")
-            .and_then(Value::as_u64)
-            .ok_or_else(|| fault("roots reply has no depth"))? as usize;
-        if depth == 0 || depth > RLN_TREE_DEPTH {
+    /// The path has `RLN_TREE_DEPTH` levels, its bits spell `leaf_index`, its
+    /// leaf is `expected_leaf` when one is given, and it hashes (zerokit
+    /// Poseidon) to its root.
+    pub(crate) fn check(&self, expected_leaf: Option<&[u8; 32]>) -> Result<(), ApiError> {
+        let leaf_index = self.leaf_index;
+        if self.path_elements.len() != RLN_TREE_DEPTH || self.path_indices.len() != RLN_TREE_DEPTH {
             return Err(fault(format!(
-                "roots reply declares an impossible depth {depth}"
+                "the zone's path for leaf {leaf_index} has {} elements and {} bits, not {RLN_TREE_DEPTH}",
+                self.path_elements.len(),
+                self.path_indices.len()
             )));
         }
-        let roots = hex32_array(o.get("valid_roots"), "roots reply valid_roots")?;
-        Ok(RootSet { depth, roots })
+        let spelled = self
+            .path_indices
+            .iter()
+            .enumerate()
+            .all(|(i, &bit)| u64::from(bit) == (leaf_index >> i) & 1);
+        if !spelled || leaf_index >> RLN_TREE_DEPTH != 0 {
+            return Err(fault(format!(
+                "the zone's path bits do not spell leaf {leaf_index}"
+            )));
+        }
+        if let Some(expected) = expected_leaf {
+            if *expected != self.leaf {
+                return Err(fault(format!(
+                    "the zone's leaf {leaf_index} is {}, not this membership's rate commitment {}",
+                    bytes_to_hex(&self.leaf),
+                    bytes_to_hex(expected)
+                )));
+            }
+        }
+        let computed = proof::merkle_root(&self.leaf, &self.path_elements, &self.path_indices)
+            .map_err(|e| fault(format!("the zone's path for leaf {leaf_index}: {e:?}")))?;
+        if computed != self.root {
+            return Err(fault(format!(
+                "the zone's path for leaf {leaf_index} hashes to {}, not to its root {}",
+                bytes_to_hex(&computed),
+                bytes_to_hex(&self.root)
+            )));
+        }
+        Ok(())
     }
 
-    pub(crate) fn lifted(&self) -> Vec<[u8; 32]> {
-        self.roots
-            .iter()
-            .map(|r| lift_root(r, self.depth))
-            .collect()
+    pub(crate) fn path_elements_hex(&self) -> Vec<String> {
+        self.path_elements.iter().map(|e| bytes_to_hex(e)).collect()
+    }
+
+    /// `get_merkle_proof`'s reply: the path and the valid-root window holding its root.
+    pub(crate) fn to_wire(&self, valid_roots: &[[u8; 32]]) -> Value {
+        serde_json::json!({
+            "depth": self.path_elements.len(),
+            "leaf": bytes_to_hex(&self.leaf),
+            "leaf_index": self.leaf_index,
+            "path_elements": self.path_elements_hex(),
+            "path_indices": self.path_indices,
+            "root": bytes_to_hex(&self.root),
+            "valid_roots": valid_roots.iter().map(|r| bytes_to_hex(r)).collect::<Vec<_>>(),
+        })
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::TestTree;
     use serde_json::json;
 
-    fn lez_proof_fixture() -> String {
-        format!(
-            r#"{{"depth":2,"leaf":"{}","leaf_index":5,"path_elements":["{}","{}"],"path_indices":[1,0],"root":"{}","valid_roots":["{}"]}}"#,
-            "aa".repeat(32),
-            "cc".repeat(32),
-            "dd".repeat(32),
-            "bb".repeat(32),
-            "ee".repeat(32),
-        )
+    fn member_tree() -> (TestTree, [u8; 32]) {
+        let leaf = TestTree::leaf(11, 100);
+        let tree = TestTree::new(&[
+            (2, TestTree::leaf(22, 300)),
+            (5, leaf),
+            (9, TestTree::leaf(33, 20)),
+        ]);
+        (tree, leaf)
     }
 
     #[test]
-    fn a_lez_proof_round_trips_to_the_same_wire_bytes() {
-        let raw = lez_proof_fixture();
-        let v: Value = serde_json::from_str(&raw).unwrap();
-        let proof = MerkleProof::from_provider_json(&v).expect("lez proof decodes");
-        assert_eq!(proof.to_wire().to_string(), raw);
+    fn a_zone_proof_of_a_test_tree_passes_every_check() {
+        let (tree, leaf) = member_tree();
+        let proof = MerkleProof::from_zone_json(&tree.zone_proof(5), 5).expect("decodes");
+        assert_eq!(proof.root, tree.root());
+        assert_eq!(proof.path_indices[..4], [1, 0, 1, 0]);
+        proof.check(Some(&leaf)).expect("a sound path passes");
+        proof.check(None).expect("the leaf check is optional");
     }
 
     #[test]
-    fn a_proof_without_valid_roots_has_no_window_and_no_wire_key() {
-        let mut v: Value = serde_json::from_str(&lez_proof_fixture()).unwrap();
-        v.as_object_mut().unwrap().remove("valid_roots");
-        let proof = MerkleProof::from_provider_json(&v).expect("zone-shaped proof decodes");
-        assert!(proof.valid_roots.is_none());
-        assert!(proof.lifted().window.is_none());
-        assert_eq!(proof.to_wire(), v);
+    fn a_path_that_does_not_hash_to_its_root_is_refused() {
+        let (tree, leaf) = member_tree();
+        let mut tampered = tree.zone_proof(5);
+        tampered["path_elements"][7] = json!(bytes_to_hex(&TestTree::leaf(44, 1)));
+        let err = MerkleProof::from_zone_json(&tampered, 5)
+            .unwrap()
+            .check(Some(&leaf))
+            .unwrap_err();
+        assert_eq!(err.kind, ErrorKind::ProviderFailure);
+        assert!(err.message.contains("not to its root"), "{}", err.message);
+
+        let mut other_root = tree.zone_proof(5);
+        other_root["root"] = json!(bytes_to_hex(&TestTree::leaf(55, 1)));
+        let err = MerkleProof::from_zone_json(&other_root, 5)
+            .unwrap()
+            .check(Some(&leaf))
+            .unwrap_err();
+        assert!(err.message.contains("not to its root"), "{}", err.message);
     }
 
     #[test]
-    fn a_malformed_merkle_proof_is_a_provider_failure() {
-        let e = "ab".repeat(32);
-        let r = "cd".repeat(32);
-        let ok = MerkleProof::from_provider_json(&json!({
-            "path_elements": [e], "path_indices": [1], "depth": 1,
-            "leaf": r, "root": r, "leaf_index": 0
-        }))
-        .expect("a well-formed reply decodes");
-        assert_eq!(ok.path_indices, vec![1]);
-        assert!(ok.valid_roots.is_none());
+    fn a_proof_for_another_leaf_is_refused() {
+        let (tree, leaf) = member_tree();
+        let err = MerkleProof::from_zone_json(&tree.zone_proof(2), 5)
+            .unwrap()
+            .check(Some(&leaf))
+            .unwrap_err();
+        assert!(
+            err.message.contains("do not spell leaf 5"),
+            "{}",
+            err.message
+        );
 
-        for bad in [
-            json!({ "path_elements": [e], "path_indices": [256], "leaf": r, "root": r, "leaf_index": 0 }),
-            json!({ "path_elements": [e], "path_indices": [2], "leaf": r, "root": r, "leaf_index": 0 }),
-            json!({ "path_elements": [e, 7], "path_indices": [1, 0], "leaf": r, "root": r, "leaf_index": 0 }),
-            json!({ "path_elements": ["ab"], "path_indices": [1], "leaf": r, "root": r, "leaf_index": 0 }),
-            json!({ "path_elements": [e], "leaf": r, "root": r, "leaf_index": 0 }),
-            json!({ "path_elements": [e], "path_indices": [1, 0], "leaf": r, "root": r, "leaf_index": 0 }),
-            json!({ "path_elements": [e], "path_indices": [1], "depth": 2, "leaf": r, "root": r, "leaf_index": 0 }),
-            json!({ "path_elements": [], "path_indices": [], "leaf": r, "root": r, "leaf_index": 0 }),
-            json!({ "path_elements": [e], "path_indices": [1], "root": r, "leaf_index": 0 }),
-            json!({ "path_elements": [e], "path_indices": [1], "leaf": r, "leaf_index": 0 }),
-            json!({ "path_elements": [e], "path_indices": [1], "leaf": r, "root": r }),
-            json!({ "path_elements": [e], "path_indices": [1], "leaf": r, "root": r, "leaf_index": 0, "valid_roots": ["ab"] }),
+        let err = MerkleProof::from_zone_json(&tree.zone_proof(2), 2)
+            .unwrap()
+            .check(Some(&leaf))
+            .unwrap_err();
+        assert!(
+            err.message
+                .contains("not this membership's rate commitment"),
+            "{}",
+            err.message
+        );
+        assert_eq!(err.kind, ErrorKind::ProviderFailure);
+    }
+
+    #[test]
+    fn a_path_of_another_depth_is_refused() {
+        let (tree, leaf) = member_tree();
+        let mut short = tree.zone_proof(5);
+        short["path_elements"].as_array_mut().unwrap().pop();
+        short["identity_path_index"].as_array_mut().unwrap().pop();
+        let err = MerkleProof::from_zone_json(&short, 5)
+            .unwrap()
+            .check(Some(&leaf))
+            .unwrap_err();
+        assert!(err.message.contains("not 20"), "{}", err.message);
+    }
+
+    #[test]
+    fn a_malformed_zone_proof_is_a_provider_failure() {
+        let (tree, _) = member_tree();
+        let good = tree.zone_proof(5);
+        for (key, bad) in [
+            ("identity_path_index", json!([2])),
+            ("identity_path_index", json!("01")),
+            ("path_elements", json!(["ab"])),
+            ("path_elements", json!(7)),
+            ("rate_commitment", json!("zz")),
+            ("root", Value::Null),
         ] {
-            let err = MerkleProof::from_provider_json(&bad)
+            let mut v = good.clone();
+            v[key] = bad.clone();
+            let err = MerkleProof::from_zone_json(&v, 5)
                 .err()
-                .unwrap_or_else(|| panic!("accepted {bad}"));
+                .unwrap_or_else(|| panic!("accepted {key}: {bad}"));
             assert_eq!(err.kind, ErrorKind::ProviderFailure);
+        }
+        assert!(MerkleProof::from_zone_json(&json!("proof"), 5).is_err());
+    }
+
+    #[test]
+    fn zone_roots_decode_newest_first() {
+        let (a, b) = ("aa".repeat(32), "bb".repeat(32));
+        let roots = roots_from_zone_json(&json!({ "roots": [
+            { "root": a, "to_lez_block_id": 9, "has_removal": false },
+            { "root": b, "to_lez_block_id": 8, "has_removal": true },
+        ] }))
+        .unwrap();
+        assert_eq!(
+            roots,
+            vec![
+                ZoneRoot {
+                    root: [0xaa; 32],
+                    has_removal: false
+                },
+                ZoneRoot {
+                    root: [0xbb; 32],
+                    has_removal: true
+                },
+            ]
+        );
+        for bad in [
+            json!({}),
+            json!({ "roots": [{ "root": a }] }),
+            json!({ "roots": [{ "root": "ab", "has_removal": false }] }),
+        ] {
+            assert_eq!(
+                roots_from_zone_json(&bad).unwrap_err().kind,
+                ErrorKind::ProviderFailure,
+                "{bad}"
+            );
         }
     }
 
     #[test]
-    fn a_shallow_proof_lifts_path_root_and_window_together() {
-        let v: Value = serde_json::from_str(&lez_proof_fixture()).unwrap();
-        let proof = MerkleProof::from_provider_json(&v).unwrap();
-        let w = proof.lifted();
-        assert_eq!(w.path_elements_hex.len(), RLN_TREE_DEPTH);
-        assert_eq!(w.path_indices.len(), RLN_TREE_DEPTH);
-        let folded = |h: &str| hex_to_bytes32(&depth_bridge::fold_root(h, 2)).unwrap();
-        assert_eq!(w.root, folded(&"bb".repeat(32)));
-        assert_eq!(w.window, Some(vec![folded(&"ee".repeat(32))]));
-    }
-
-    #[test]
-    fn a_shallow_registry_reports_roots_at_circuit_depth() {
-        let root = "11".repeat(32);
-        let reply = json!({ "depth": 9, "valid_roots": [root] });
-        let lifted = RootSet::from_provider_json(&reply)
-            .expect("depth-9 reply")
-            .lifted();
-        assert_eq!(lifted.len(), 1);
-        let lifted_hex = bytes_to_hex(&lifted[0]);
-        assert_ne!(
-            lifted_hex, root,
-            "a depth-9 root must not pass through unlifted"
-        );
-        assert_eq!(
-            lifted_hex,
-            depth_bridge::fold_root(&root, 9),
-            "the window must hold exactly what generate_proof folds to"
-        );
-    }
-
-    #[test]
-    fn a_full_depth_registry_passes_through() {
-        let root = "22".repeat(32);
-        let reply = json!({ "depth": RLN_TREE_DEPTH, "valid_roots": [root] });
-        let lifted = RootSet::from_provider_json(&reply)
-            .expect("full-depth reply")
-            .lifted();
-        assert_eq!(
-            lifted.iter().map(|r| bytes_to_hex(r)).collect::<Vec<_>>(),
-            vec![root]
-        );
-    }
-
-    #[test]
-    fn a_reply_with_no_depth_or_an_absurd_one_is_refused() {
-        let root = "44".repeat(32);
-        for bad in [
-            json!({ "valid_roots": [root] }),
-            json!({ "depth": 0, "valid_roots": [root] }),
-            json!({ "depth": 99, "valid_roots": [root] }),
-            json!({ "depth": 9, "valid_roots": ["not hex"] }),
-            json!({ "depth": 9 }),
-            json!("not a reply"),
-            json!([root]),
-        ] {
-            let err = RootSet::from_provider_json(&bad)
-                .err()
-                .unwrap_or_else(|| panic!("accepted {bad}"));
-            assert_eq!(err.kind, ErrorKind::ProviderFailure);
-        }
+    fn the_wire_proof_names_its_window() {
+        let (tree, _) = member_tree();
+        let proof = MerkleProof::from_zone_json(&tree.zone_proof(5), 5).unwrap();
+        let wire = proof.to_wire(&[tree.root()]);
+        assert_eq!(wire["depth"], 20);
+        assert_eq!(wire["leaf_index"], 5);
+        assert_eq!(wire["root"], bytes_to_hex(&tree.root()));
+        assert_eq!(wire["valid_roots"], json!([bytes_to_hex(&tree.root())]));
+        assert_eq!(wire["path_indices"].as_array().unwrap().len(), 20);
     }
 }

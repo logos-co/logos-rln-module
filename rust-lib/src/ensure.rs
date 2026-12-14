@@ -60,7 +60,13 @@ fn read_interval(waited: Duration) -> Duration {
     }
 }
 
-const DECLARED_GAS_LIMIT: u128 = 10_000_000;
+/// rln_lez_module's wallet gas limit (7.0.0: `wallet::GAS_LIMIT`, also its
+/// wallet_config.json's `gas_limit`): the budget a send is simulated within and
+/// the most it may declare. A Register declares its measured cycles plus a 25%
+/// margin, far less, but that module refuses a registration as
+/// insufficient_balance unless the payer holds price + GAS_LIMIT x the exec
+/// ceiling + 100,000 x the storage ceiling, so this follows that check.
+const DECLARED_GAS_LIMIT: u128 = 2_000_000;
 
 const ASSUMED_DATA_BYTES: u128 = 100_000;
 
@@ -388,8 +394,10 @@ impl RegistryMachine {
         );
         let mut retry = None;
         let (code, why) = match first_look(&self.registry, &a) {
-            FirstLook::Listed => {
-                self.state = MachineState::Allocating { allocator: a };
+            FirstLook::Listed(found) => {
+                self.state = MachineState::Allocating {
+                    allocator: a.with_candidates(found),
+                };
                 return;
             }
             FirstLook::Miss(why) => {
@@ -419,7 +427,7 @@ impl RegistryMachine {
                 self.state = MachineState::PendingConfirmation(PendingConfirm::Delegated(
                     Box::new(DelegatedPending {
                         hash,
-                        allocator,
+                        allocator: allocator.with_candidates(Vec::new()),
                         who,
                         started: Instant::now(),
                         attribution_started: None,
@@ -457,7 +465,7 @@ impl RegistryMachine {
                     self.registry.canonical
                 );
                 let retry = if allocator.discover {
-                    Some(allocator)
+                    Some(allocator.with_candidates(Vec::new()))
                 } else {
                     None
                 };
@@ -1122,16 +1130,19 @@ fn adopt_landed_failed(
     let Ok(backend) = backend_of(registry) else {
         return false;
     };
-    let mut failed: Vec<_> = records_for_registry(store, registry)
+    let mut candidates: Vec<_> = records_for_registry(store, registry)
         .into_iter()
         .filter(|r| {
             !r.quarantined
-                && r.cache.state == MembershipState::Failed
+                && matches!(
+                    r.cache.state,
+                    MembershipState::Prepared | MembershipState::Failed
+                )
                 && r.cache.first_active_at.is_none()
         })
         .collect();
-    failed.sort_by_key(|a| std::cmp::Reverse(a.identity.submitted_at));
-    for r in failed {
+    candidates.sort_by_key(|a| std::cmp::Reverse(a.identity.submitted_at));
+    for r in candidates {
         let Ok(Some(pm)) = backend
             .registry
             .get_membership(registry, &r.identity.identity_commitment)
@@ -1141,8 +1152,9 @@ fn adopt_landed_failed(
         if !pm.state.is_usable() {
             continue;
         }
+        let expected = r.cache.state;
         let updated = store.update_cache(&r.hash, |m| {
-            if m.state != MembershipState::Failed {
+            if m.state != expected {
                 return;
             }
             m.state = pm.state;
@@ -1154,10 +1166,15 @@ fn adopt_landed_failed(
             m.retryable = None;
         });
         if let Ok(prior) = updated {
-            if prior == MembershipState::Failed {
+            if prior == expected {
                 crate::lifecycle::emit_transition(&r.hash, &r, prior, pm.state);
+                let label = if prior == MembershipState::Prepared {
+                    "adopted prepared membership"
+                } else {
+                    "adopted previously failed membership"
+                };
                 eprintln!(
-                    "provision {}: adopted previously failed membership {} found {:?} on-chain at leaf {:?}",
+                    "provision {}: {label} {} found {:?} on-chain at leaf {:?}",
                     registry.canonical, r.hash, pm.state, pm.leaf_index
                 );
                 return true;
@@ -1251,7 +1268,7 @@ fn ask_again(
         a.auth_type.as_deref(),
         &a.bootstrap_peers,
     );
-    let miss = match probe {
+    let found = match probe {
         Err(ApiError { message: e, .. }) | Ok(DiscoverReply::Failed(e)) => {
             eprintln!(
                 "provision {}: discover failed: {e}; probing again in {next}s",
@@ -1276,24 +1293,27 @@ fn ask_again(
             joined: false,
             peers,
             ..
-        }) => Some(format!("discovery not joined ({peers} peers)")),
+        }) => Err(format!("discovery not joined ({peers} peers)")),
         Ok(DiscoverReply::Listed {
-            candidates: 0,
-            peers,
-            ..
-        }) => Some(format!("discovery: no allocator yet ({peers} peers)")),
-        Ok(DiscoverReply::Listed { .. }) => None,
+            candidates, peers, ..
+        }) if candidates.is_empty() => {
+            Err(format!("discovery: no allocator yet ({peers} peers)"))
+        }
+        Ok(DiscoverReply::Listed { candidates, .. }) => Ok(candidates),
     };
-    if let Some(why) = miss {
-        let why = format!("{who}: {why}");
-        eprintln!(
-            "provision {}: {why}; probing again in {next}s",
-            registry.canonical
-        );
-        set_fallback(&registry.canonical, FallbackCode::NotFound, why);
-        return AskAgain::NotGranted;
-    }
-    match submit_delegated(registry, rate_limit, &a) {
+    let found = match found {
+        Ok(found) => found,
+        Err(why) => {
+            let why = format!("{who}: {why}");
+            eprintln!(
+                "provision {}: {why}; probing again in {next}s",
+                registry.canonical
+            );
+            set_fallback(&registry.canonical, FallbackCode::NotFound, why);
+            return AskAgain::NotGranted;
+        }
+    };
+    match submit_delegated(registry, rate_limit, &a.with_candidates(found)) {
         DelegatedSubmit::Submitted { hash, who } => {
             AskAgain::Submitted(PendingConfirm::Delegated(Box::new(DelegatedPending {
                 hash,
@@ -1337,7 +1357,7 @@ fn ask_again(
 }
 
 enum FirstLook {
-    Listed,
+    Listed(Vec<serde_json::Value>),
     Miss(String),
     Gone(String),
 }
@@ -1354,11 +1374,11 @@ fn first_look(registry: &registry_id::CanonicalRegistryId, a: &DelegatedOptions)
             ..
         }) => FirstLook::Miss(format!("discovery not joined ({peers} peers)")),
         Ok(DiscoverReply::Listed {
-            candidates: 0,
-            peers,
-            ..
-        }) => FirstLook::Miss(format!("discovery: no allocator yet ({peers} peers)")),
-        Ok(DiscoverReply::Listed { .. }) => FirstLook::Listed,
+            candidates, peers, ..
+        }) if candidates.is_empty() => {
+            FirstLook::Miss(format!("discovery: no allocator yet ({peers} peers)"))
+        }
+        Ok(DiscoverReply::Listed { candidates, .. }) => FirstLook::Listed(candidates),
         Ok(DiscoverReply::Unavailable(e) | DiscoverReply::Failed(e))
         | Err(ApiError { message: e, .. }) => FirstLook::Gone(e),
     }
@@ -1719,7 +1739,7 @@ mod tests {
     fn the_reserve_is_sized_from_the_quoted_ceiling() {
         let (reserve, basis) = fee_reserve(Ok(devnet_quote()));
         assert_eq!(basis, ReserveBasis::Quote(15082));
-        assert_eq!(reserve, 181_800_000);
+        assert_eq!(reserve, 37_800_000);
         assert!(reserve < FALLBACK_FEE_RESERVE);
     }
 
@@ -1741,7 +1761,7 @@ mod tests {
 
     #[test]
     fn no_quote_falls_back_to_the_fixed_reserve() {
-        assert_eq!(FALLBACK_FEE_RESERVE, 646_400_000);
+        assert_eq!(FALLBACK_FEE_RESERVE, 134_400_000);
         let fallback = (FALLBACK_FEE_RESERVE, ReserveBasis::Fallback);
         let failure = ApiError::new(ErrorKind::ProviderFailure, "get_fee_state failed");
         assert_eq!(fee_reserve(Err(failure)), fallback);
@@ -1758,17 +1778,18 @@ mod tests {
         assert_eq!(fee_reserve(Ok(stringly)), fallback);
     }
 
+    /// A payer this gate admits is not then refused by rln_lez_module's own
+    /// pre-send check, which asks price + GAS_LIMIT x the exec ceiling +
+    /// 100,000 x the storage ceiling at the quote it reads.
     #[test]
-    fn affordability_counts_the_fee_reserve_not_just_the_price() {
-        let price = 100u128 * 10_000;
+    fn the_reserve_covers_the_lez_module_pre_send_check() {
+        let lez_module_reserve = DECLARED_GAS_LIMIT * 9 + ASSUMED_DATA_BYTES * 9;
         let (quoted, _) = fee_reserve(Ok(devnet_quote()));
         for reserve in [quoted, FALLBACK_FEE_RESERVE] {
             assert!(
-                reserve > price * 100,
-                "if the reserve ever stops dwarfing the price, revisit this gate: \
-                 reserve {reserve}, price {price}"
+                reserve >= lez_module_reserve,
+                "reserve {reserve} below the lez module's {lez_module_reserve}"
             );
-            assert!(price < price.saturating_add(reserve));
         }
     }
 
@@ -2212,8 +2233,8 @@ mod tests {
             let step = ensure::progress(&pass.registry).expect("a step is recorded");
             assert_eq!(
                 pass.counts(),
-                (1, 0, 1, 2),
-                "{name}: the funded submit was reached"
+                (1, 0, 1, 1),
+                "{name}: the funded submit was reached reusing the single commitment"
             );
             assert_eq!(
                 step.step,
@@ -2248,8 +2269,8 @@ mod tests {
         pass.run(&serde_json::json!({}));
         assert_eq!(
             pass.counts(),
-            (1, 1, 1, 2),
-            "one probe, then the funded submit"
+            (1, 1, 1, 1),
+            "one probe, then the funded submit reusing the single commitment"
         );
     }
 
@@ -2375,7 +2396,7 @@ mod tests {
             }),
         );
         pass.run(&serde_json::json!({ "peer_id": "p", "multiaddr": "/m", "discover": false }));
-        assert_eq!(pass.counts(), (1, 0, 1, 2));
+        assert_eq!(pass.counts(), (1, 0, 1, 1));
     }
 
     #[test]
@@ -3244,6 +3265,307 @@ mod tests {
         );
         assert_eq!(ensure::progress(&mix).unwrap().step, Step::Done);
         assert!(store.records_for(&mix).iter().any(|r| r.cache.state.is_usable()));
+
+        *crate::lock(&crate::test_support::INSTALLED_ALLOCATOR) = None;
+        crate::sealed_store::store::publish(None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ensure_reuses_prepared_identity_across_delegated_retries_and_funded_fallback() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize};
+        use std::sync::Arc;
+
+        use crate::provider::{Backend, Payer, ProviderMembership, RegisterCallback, Registry};
+
+        struct RecordingFundedRegistry {
+            funded_commitments: Arc<Mutex<Vec<String>>>,
+            active_commitment: Arc<Mutex<Option<String>>>,
+        }
+
+        impl Registry for RecordingFundedRegistry {
+            fn get_membership(
+                &self,
+                _: &registry_id::CanonicalRegistryId,
+                commitment: &str,
+            ) -> Result<Option<ProviderMembership>, ApiError> {
+                let landed = crate::lock(&self.active_commitment)
+                    .as_deref()
+                    .is_some_and(|c| c == commitment);
+                if landed {
+                    Ok(Some(ProviderMembership {
+                        state: MembershipState::Active,
+                        leaf_index: Some(9),
+                        rate_limit: 100,
+                    }))
+                } else {
+                    Ok(None)
+                }
+            }
+
+            fn register_async(
+                &self,
+                _: &registry_id::CanonicalRegistryId,
+                commitment_hex: &str,
+                _: u64,
+                done: RegisterCallback,
+            ) -> Result<(), ApiError> {
+                crate::lock(&self.funded_commitments).push(commitment_hex.to_string());
+                *crate::lock(&self.active_commitment) = Some(commitment_hex.to_string());
+                done(Ok(serde_json::json!({"leaf_index": 9, "tx_hash": "0xfund"}).to_string()));
+                Ok(())
+            }
+
+            fn get_registry_bounds(
+                &self,
+                _: &registry_id::CanonicalRegistryId,
+            ) -> Result<serde_json::Value, ApiError> {
+                Ok(serde_json::json!({
+                    "price_per_unit": "1",
+                    "min_rate_limit": 1,
+                    "max_rate_limit": 1000,
+                }))
+            }
+
+            fn check_registry(
+                &self,
+                _: &registry_id::CanonicalRegistryId,
+            ) -> Result<serde_json::Value, ApiError> {
+                Ok(serde_json::json!({"ok": true}))
+            }
+        }
+
+        struct DelayedFundedPayer {
+            funded: Arc<AtomicBool>,
+        }
+
+        impl Payer for DelayedFundedPayer {
+            fn wallet_status(&self) -> Result<serde_json::Value, ApiError> {
+                Ok(serde_json::json!({
+                    "detail": "",
+                    "payer": "fake",
+                    "payer_public_key": "00cc",
+                    "ready": true,
+                    "state": "ready",
+                }))
+            }
+
+            fn payer_balance(&self) -> Result<u128, ApiError> {
+                if self.funded.load(Ordering::SeqCst) {
+                    Ok(1_000_000_000)
+                } else {
+                    Ok(0)
+                }
+            }
+
+            fn fee_state(&self) -> Result<serde_json::Value, ApiError> {
+                Err(ApiError::new(ErrorKind::ProviderFailure, "no quote"))
+            }
+        }
+
+        let _serial = crate::lock(&TEST_GLOBAL_LOCK);
+        crate::worker::reset_for_test();
+        let prev_retry = DISCOVERY_RETRY_SECS.swap(0, Ordering::SeqCst);
+        let dir =
+            std::env::temp_dir().join(format!("rln-ensure-prepared-reuse-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (imp, store) = imp_with_store(dir.clone());
+        assert!(imp
+            .unlock_keystore("pw".into())
+            .contains(r#""unlocked":true"#));
+
+        let registry = registry_id::parse("fakens:local:prep-reuse")
+            .unwrap()
+            .canonical;
+        let prep: serde_json::Value =
+            serde_json::from_str(&imp.prepare_membership(registry.clone(), String::new())).unwrap();
+        let prepared_commitment = prep["credential"]["identity_commitment"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let prepared_hash = prep["membership_hash"].as_str().unwrap().to_string();
+
+        let funded_commitments = Arc::new(Mutex::new(Vec::<String>::new()));
+        let active_commitment = Arc::new(Mutex::new(None::<String>));
+        let funded_flag = Arc::new(AtomicBool::new(false));
+        let reg_impl = Box::leak(Box::new(RecordingFundedRegistry {
+            funded_commitments: Arc::clone(&funded_commitments),
+            active_commitment: Arc::clone(&active_commitment),
+        }));
+        let tree_impl = Box::leak(Box::new(crate::provider::fake::FakeTree::default()));
+        let payer_impl = Box::leak(Box::new(DelayedFundedPayer {
+            funded: Arc::clone(&funded_flag),
+        }));
+        crate::test_support::install_backend(Backend {
+            tree: tree_impl,
+            registry: reg_impl,
+            payer: payer_impl,
+        });
+
+        let delegated_commitments = Arc::new(Mutex::new(Vec::<String>::new()));
+        let del_cb = Arc::clone(&delegated_commitments);
+        let alloc_calls = Arc::new(AtomicUsize::new(0));
+        let alloc_cb = Arc::clone(&alloc_calls);
+        let funded_cb = Arc::clone(&funded_flag);
+        crate::test_support::install_allocator(Box::new(move |method, args| {
+            if method == "discover" {
+                return listed(1);
+            }
+            if let Some(c) = args["identityCommitment"].as_str() {
+                crate::lock(&del_cb).push(c.to_string());
+            }
+            let n = alloc_cb.fetch_add(1, Ordering::SeqCst);
+            if n == 0 {
+                // First delegated attempt misses (retryable).
+                Ok(serde_json::json!({
+                    "kind": "no_provider",
+                    "discovery": "none_advertising",
+                    "error": "allocator busy",
+                    "discovered": true,
+                })
+                .to_string())
+            } else {
+                // Second delegated attempt (retry) refuses permanently, then funds arrive.
+                funded_cb.store(true, Ordering::SeqCst);
+                Ok(serde_json::json!({
+                    "kind": "refused",
+                    "reason": "credential_used",
+                    "error": "credential already used",
+                    "allocatorPeerId": "p",
+                    "discovered": true,
+                })
+                .to_string())
+            }
+        }));
+
+        // Confirm funded registration via a short background poller tick once it submits.
+        let store_for_confirm = Arc::clone(&store);
+        let hash_for_confirm = prepared_hash.clone();
+        let active_for_confirm = Arc::clone(&active_commitment);
+        let confirm_thread = std::thread::spawn(move || {
+            for _ in 0..200 {
+                if crate::lock(&active_for_confirm).is_some() {
+                    let _ = store_for_confirm.update_cache(&hash_for_confirm, |m| {
+                        m.state = MembershipState::Active;
+                        m.leaf_index = Some(9);
+                    });
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        });
+
+        let alloc =
+            DelegatedOptions::from_allocator_block(Some(&serde_json::json!({})), "x").unwrap();
+        let ticket = ensure::supersede();
+        ensure::run_with(
+            vec![ensure::Provision {
+                registry: registry.clone(),
+                rate_limit: 100,
+                allocator: alloc,
+            }],
+            ticket,
+        );
+        let _ = confirm_thread.join();
+
+        let del = crate::lock(&delegated_commitments).clone();
+        let fund = crate::lock(&funded_commitments).clone();
+        assert_eq!(
+            del.len(),
+            2,
+            "expected initial delegated attempt + 1 retry, got {del:?}"
+        );
+        assert!(
+            del.iter().all(|c| c == &prepared_commitment),
+            "all delegated attempts must reuse the Prepared commitment"
+        );
+        assert_eq!(
+            fund,
+            vec![prepared_commitment.clone()],
+            "funded fallback must reuse the exact same Prepared commitment"
+        );
+        assert_eq!(
+            store.records_for(&registry).len(),
+            1,
+            "must never mint a second keystore record"
+        );
+        let final_rec = store.membership(&prepared_hash).unwrap();
+        assert_eq!(final_rec.cache.state, MembershipState::Active);
+
+        // Calling prepare_membership again returns the same active commitment.
+        let again: serde_json::Value =
+            serde_json::from_str(&imp.prepare_membership(registry, String::new())).unwrap();
+        assert_eq!(again["membership_hash"], prepared_hash);
+        assert_eq!(again["state"], "active");
+
+        DISCOVERY_RETRY_SECS.store(prev_retry, Ordering::SeqCst);
+        *crate::lock(&crate::test_support::INSTALLED_ALLOCATOR) = None;
+        crate::sealed_store::store::publish(None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ensure_adopts_gifted_prepared_membership_without_allocator_or_spend() {
+        use std::sync::atomic::AtomicUsize;
+        use std::sync::Arc;
+
+        use crate::provider::fake::{self, FakePayer, FakeRegistry, FakeTree};
+
+        let _serial = crate::lock(&TEST_GLOBAL_LOCK);
+        crate::worker::reset_for_test();
+        let dir =
+            std::env::temp_dir().join(format!("rln-ensure-prepared-gift-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (imp, store) = imp_with_store(dir.clone());
+        assert!(imp
+            .unlock_keystore("pw".into())
+            .contains(r#""unlocked":true"#));
+
+        let registry = registry_id::parse("fakens:local:prep-gift")
+            .unwrap()
+            .canonical;
+        let prep: serde_json::Value =
+            serde_json::from_str(&imp.prepare_membership(registry.clone(), String::new())).unwrap();
+        let hash = prep["membership_hash"].as_str().unwrap().to_string();
+
+        // Simulate friend registering the Prepared commitment on-chain before ensure runs.
+        crate::test_support::install_backend(fake::backend(
+            FakeTree::default(),
+            FakeRegistry {
+                membership: Some(Some((MembershipState::Active, Some(4), 100))),
+                bounds: None,
+            },
+            FakePayer { balance: Some(0) },
+        ));
+        let alloc_calls = Arc::new(AtomicUsize::new(0));
+        let alloc_cb = Arc::clone(&alloc_calls);
+        crate::test_support::install_allocator(Box::new(move |_, _| {
+            alloc_cb.fetch_add(1, Ordering::SeqCst);
+            listed(1)
+        }));
+
+        let alloc =
+            DelegatedOptions::from_allocator_block(Some(&serde_json::json!({})), "x").unwrap();
+        let ticket = ensure::supersede();
+        ensure::run_with(
+            vec![ensure::Provision {
+                registry: registry.clone(),
+                rate_limit: 100,
+                allocator: alloc,
+            }],
+            ticket,
+        );
+
+        assert_eq!(
+            alloc_calls.load(Ordering::SeqCst),
+            0,
+            "ensure must adopt gifted Prepared membership without calling allocator"
+        );
+        let rec = store.membership(&hash).unwrap();
+        assert_eq!(rec.cache.state, MembershipState::Active);
+        assert_eq!(rec.cache.leaf_index, Some(4));
+        assert_eq!(store.records_for(&registry).len(), 1);
+        assert_eq!(ensure::progress(&registry).unwrap().step, Step::Done);
 
         *crate::lock(&crate::test_support::INSTALLED_ALLOCATOR) = None;
         crate::sealed_store::store::publish(None);

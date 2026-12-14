@@ -4,15 +4,16 @@ use std::time::Duration;
 
 use crate::error::{ApiError, ErrorKind};
 use crate::provider;
-use crate::registry_id::CanonicalRegistryId;
-use crate::tree::TreeSource;
+use crate::registry_id::{bytes_to_hex, CanonicalRegistryId};
+use crate::tree::{TreeSource, ZoneRoot};
 use crate::util::lock;
 
 const REFRESH_INTERVAL: Duration = Duration::from_secs(10);
 
 const STALE_AFTER_SECS: u64 = 60;
 
-const WINDOW_CAP: usize = 5;
+/// RLN-MEMBERSHIP-ZONE's window: the newest 5 valid roots.
+pub(crate) const WINDOW_CAP: usize = 5;
 
 struct Window {
     roots: Vec<[u8; 32]>,
@@ -41,10 +42,22 @@ pub(crate) fn nudge() {
     }
 }
 
-pub(crate) fn adopt(canonical: &str, roots: Vec<[u8; 32]>) {
-    if roots.is_empty() {
-        return;
+/// The valid-root window from the zone's roots (newest first): the newest
+/// `WINDOW_CAP`, cut after the newest root whose batch removed a leaf. That
+/// root stays valid; the roots before it are the ones a removed member could
+/// still prove under, so they are not.
+pub(crate) fn cut_window(roots: &[ZoneRoot]) -> Vec<[u8; 32]> {
+    let mut window = Vec::new();
+    for r in roots.iter().take(WINDOW_CAP) {
+        window.push(r.root);
+        if r.has_removal {
+            break;
+        }
     }
+    window
+}
+
+fn install(canonical: &str, roots: Vec<[u8; 32]>) {
     lock(&WINDOWS).get_or_insert_with(HashMap::new).insert(
         canonical.to_string(),
         Window {
@@ -54,24 +67,9 @@ pub(crate) fn adopt(canonical: &str, roots: Vec<[u8; 32]>) {
     );
 }
 
-pub(crate) fn admit(canonical: &str, root: [u8; 32]) {
-    let mut guard = lock(&WINDOWS);
-    let windows = guard.get_or_insert_with(HashMap::new);
-    match windows.get_mut(canonical) {
-        Some(w) if w.roots.contains(&root) => {}
-        Some(w) => {
-            w.roots.insert(0, root);
-            w.roots.truncate(WINDOW_CAP);
-        }
-        None => {
-            windows.insert(
-                canonical.to_string(),
-                Window {
-                    roots: vec![root],
-                    updated_at: crate::util::now_unix(),
-                },
-            );
-        }
+fn forget(canonical: &str) {
+    if let Some(windows) = lock(&WINDOWS).as_mut() {
+        windows.remove(canonical);
     }
 }
 
@@ -146,24 +144,64 @@ fn refresh_one(registry: &CanonicalRegistryId) -> Result<(), ApiError> {
             format!("no registry provider for namespace {}", registry.namespace),
         )
     })?;
-    refresh_one_with(registry, backend.tree)
+    refresh_with(registry, backend.tree).map(|_| ())
 }
 
-fn refresh_one_with(registry: &CanonicalRegistryId, tree: &dyn TreeSource) -> Result<(), ApiError> {
-    let roots = tree.valid_roots(registry)?.lifted();
-    let mut guard = lock(&WINDOWS);
-    let windows = guard.get_or_insert_with(HashMap::new);
-    let window = Window {
-        roots,
-        updated_at: crate::util::now_unix(),
-    };
-    match windows.get_mut(&registry.canonical) {
-        Some(w) => *w = window,
-        None => {
-            windows.insert(registry.canonical.clone(), window);
+/// Ask the zone for the registry's roots and install the window cut from
+/// them. A zone that is not ready, or has no valid root, leaves the registry
+/// cold at once; a zone that cannot be reached leaves the window in place
+/// until it goes stale.
+pub(crate) fn refresh_with(
+    registry: &CanonicalRegistryId,
+    tree: &dyn TreeSource,
+) -> Result<Vec<[u8; 32]>, ApiError> {
+    let window = match tree.roots(registry) {
+        Ok(roots) => cut_window(&roots),
+        Err(e) => {
+            if e.kind == ErrorKind::NotReady {
+                forget(&registry.canonical);
+            }
+            return Err(e);
         }
+    };
+    if window.is_empty() {
+        forget(&registry.canonical);
+        return Err(ApiError::new(
+            ErrorKind::NotReady,
+            format!(
+                "the RLN zone serves no valid root for {}",
+                registry.canonical
+            ),
+        ));
     }
-    Ok(())
+    install(&registry.canonical, window.clone());
+    Ok(window)
+}
+
+/// The fresh window when it holds `root`, else the window of one refresh when
+/// that holds it; `not_ready` otherwise. A proof at a root outside the window
+/// is neither cached nor used.
+pub(crate) fn holding(
+    registry: &CanonicalRegistryId,
+    root: &[u8; 32],
+    tree: &dyn TreeSource,
+) -> Result<Vec<[u8; 32]>, ApiError> {
+    track(registry);
+    if let Some(window) = window(&registry.canonical).filter(|w| w.contains(root)) {
+        return Ok(window);
+    }
+    let window = refresh_with(registry, tree)?;
+    if window.contains(root) {
+        return Ok(window);
+    }
+    Err(ApiError::new(
+        ErrorKind::NotReady,
+        format!(
+            "the RLN zone's path is at root {}, which is not in the accepted-root window of {}; retry",
+            bytes_to_hex(root),
+            registry.canonical
+        ),
+    ))
 }
 
 #[cfg(test)]
@@ -187,42 +225,125 @@ mod tests {
         assert!(window("logos:local:never-refreshed").is_none());
     }
 
-    #[test]
-    fn admit_puts_a_proofs_root_first_and_keeps_the_window_size() {
-        let canonical = "logos:local:admit-test";
-        admit(canonical, [1; 32]);
-        assert_eq!(
-            window(canonical),
-            Some(vec![[1; 32]]),
-            "no window yet: the root alone is one"
-        );
-        adopt(canonical, (2..=6).map(|n| [n; 32]).collect());
-        admit(canonical, [4; 32]);
-        assert_eq!(
-            window(canonical).unwrap()[0],
-            [2; 32],
-            "a root already in the window moves nothing"
-        );
-        admit(canonical, [9; 32]);
-        let w = window(canonical).unwrap();
-        assert_eq!(w.len(), WINDOW_CAP);
-        assert_eq!(
-            (w[0], w[4]),
-            ([9; 32], [5; 32]),
-            "newest first; the oldest drops out"
-        );
+    fn roots(spec: &[(u8, bool)]) -> Vec<ZoneRoot> {
+        spec.iter()
+            .map(|&(n, has_removal)| ZoneRoot {
+                root: [n; 32],
+                has_removal,
+            })
+            .collect()
     }
 
     #[test]
-    fn adopt_installs_a_fresh_window_and_skips_empty() {
-        let canonical = "logos:local:adopt-test";
-        adopt(canonical, vec![]);
-        assert!(
-            window(canonical).is_none(),
-            "empty adoption must be a no-op"
+    fn the_window_is_cut_at_the_newest_removal_and_capped_at_five() {
+        assert_eq!(
+            cut_window(&roots(&[(9, false), (8, true), (7, false), (6, true)])),
+            vec![[9; 32], [8; 32]],
+            "the removing root stays; older ones are invalid"
         );
-        adopt(canonical, vec![[7u8; 32]]);
-        assert_eq!(window(canonical).expect("adopted window"), vec![[7u8; 32]]);
+        assert_eq!(cut_window(&roots(&[(9, true), (8, false)])), vec![[9; 32]]);
+        assert_eq!(
+            cut_window(&roots(&[
+                (9, false),
+                (8, false),
+                (7, false),
+                (6, false),
+                (5, false),
+                (4, true),
+                (3, false)
+            ])),
+            (5..=9).rev().map(|n| [n; 32]).collect::<Vec<_>>(),
+            "five at most, a removal past them changes nothing"
+        );
+        assert!(cut_window(&[]).is_empty());
+    }
+
+    #[test]
+    fn a_refresh_installs_the_cut_window_and_not_ready_leaves_the_registry_cold() {
+        use crate::provider::fake::FakeTree;
+        use crate::test_support::roots_reply;
+        let registry = crate::registry_id::parse("fakens:local:roots-cut").unwrap();
+        let tree = |reply: serde_json::Value| FakeTree {
+            proof: None,
+            roots: Some(reply),
+        };
+
+        let window = refresh_with(
+            &registry,
+            &tree(roots_reply(&[
+                ([3; 32], false),
+                ([2; 32], true),
+                ([1; 32], false),
+            ])),
+        )
+        .expect("refreshed");
+        assert_eq!(window, vec![[3; 32], [2; 32]]);
+        assert_eq!(window_of(&registry), Some(vec![[3; 32], [2; 32]]));
+
+        let unreachable =
+            tree(serde_json::json!({ "kind": "no_provider", "error": "dial failed" }));
+        assert_eq!(
+            refresh_with(&registry, &unreachable).unwrap_err().kind,
+            ErrorKind::ProviderFailure
+        );
+        assert_eq!(
+            window_of(&registry),
+            Some(vec![[3; 32], [2; 32]]),
+            "an unreachable zone keeps the window until it goes stale"
+        );
+
+        let not_ready = tree(serde_json::json!({ "kind": "not_ready", "error": "zone is stale" }));
+        assert_eq!(
+            refresh_with(&registry, &not_ready).unwrap_err().kind,
+            ErrorKind::NotReady
+        );
+        assert_eq!(
+            window_of(&registry),
+            None,
+            "a zone that is not ready is cold now"
+        );
+
+        refresh_with(&registry, &tree(roots_reply(&[([3; 32], false)]))).unwrap();
+        assert_eq!(
+            refresh_with(&registry, &tree(roots_reply(&[])))
+                .unwrap_err()
+                .kind,
+            ErrorKind::NotReady
+        );
+        assert_eq!(window_of(&registry), None, "no valid root is cold");
+    }
+
+    #[test]
+    fn a_root_outside_the_window_is_refused_after_one_refresh() {
+        use crate::provider::fake::FakeTree;
+        use crate::test_support::roots_reply;
+        let registry = crate::registry_id::parse("fakens:local:roots-holding").unwrap();
+        set_window_for_test(&registry.canonical, vec![[1; 32]], crate::util::now_unix());
+        let zone = FakeTree {
+            proof: None,
+            roots: Some(roots_reply(&[([2; 32], false), ([1; 32], true)])),
+        };
+        assert_eq!(
+            holding(&registry, &[1; 32], &zone).unwrap(),
+            vec![[1; 32]],
+            "a held root needs no refresh"
+        );
+        assert_eq!(
+            holding(&registry, &[2; 32], &zone).unwrap(),
+            vec![[2; 32], [1; 32]],
+            "a newer root is found by one refresh"
+        );
+        let err = holding(&registry, &[7; 32], &zone).unwrap_err();
+        assert_eq!(err.kind, ErrorKind::NotReady);
+        assert!(
+            err.message.contains("accepted-root window"),
+            "{}",
+            err.message
+        );
+    }
+
+    fn window_of(registry: &CanonicalRegistryId) -> Option<Vec<[u8; 32]>> {
+        window(&registry.canonical)
     }
 
     #[test]
