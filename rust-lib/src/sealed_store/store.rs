@@ -9,7 +9,10 @@ use crate::error::{ApiError, ErrorKind};
 use crate::lifecycle::{
     CacheFile, CacheFileRef, CacheState, MembershipRecord, MembershipState, StoredCredential,
 };
-use crate::rate_limit::{remaining, reserve_slot, AllocError, AllocationState, EpochAllocation};
+use crate::rate_limit::{
+    release_slot, remaining, reserve_slot, AllocError, AllocationState, EpochAllocation,
+    ReleaseError,
+};
 use crate::registry_id;
 use crate::registry_id::{bytes_to_hex, hex_to_vec};
 use crate::sealed_store::crypto::{self, KdfParams, MasterKey, SubKeys};
@@ -261,7 +264,7 @@ impl Store {
             ));
         }
 
-        if cred_count == 0 {
+        if inner.sealed.is_none() {
             let params =
                 provision_params().map_err(|e| ApiError::internal(format!("kdf params: {e}")))?;
             let keys = derive_keys(password, &params)?;
@@ -417,6 +420,42 @@ impl Store {
         credential: &StoredCredential,
         rate_limit: u64,
     ) -> Result<(), ApiError> {
+        self.insert_with_cache(
+            hash,
+            identity,
+            credential,
+            CacheState {
+                state: MembershipState::Pending,
+                rate_limit: Some(rate_limit),
+                ..CacheState::default()
+            },
+        )
+    }
+
+    pub fn insert_prepared(
+        &self,
+        hash: &str,
+        identity: IdentityBlock,
+        credential: &StoredCredential,
+    ) -> Result<(), ApiError> {
+        self.insert_with_cache(
+            hash,
+            identity,
+            credential,
+            CacheState {
+                state: MembershipState::Prepared,
+                ..CacheState::default()
+            },
+        )
+    }
+
+    fn insert_with_cache(
+        &self,
+        hash: &str,
+        identity: IdentityBlock,
+        credential: &StoredCredential,
+        initial_cache: CacheState,
+    ) -> Result<(), ApiError> {
         let mut guard = crate::util::lock(&self.write);
         let inner = &mut *guard;
         ensure_open(inner)?;
@@ -424,6 +463,21 @@ impl Store {
             return Err(ApiError::new(
                 ErrorKind::Locked,
                 "unlock_keystore before registering",
+            ));
+        }
+        let Some(sealed) = inner.sealed.as_ref() else {
+            return Err(ApiError::internal("sealed store is not provisioned"));
+        };
+        if !sealed.credentials.contains_key(hash)
+            && (sealed.credentials.len() >= format::MAX_CREDENTIALS
+                || inner.sections.len() >= format::MAX_SECTIONS)
+        {
+            return Err(ApiError::new(
+                ErrorKind::Permanent,
+                format!(
+                    "keystore credential limit reached ({})",
+                    format::MAX_CREDENTIALS
+                ),
             ));
         }
         let was_census_quarantined = inner.census_quarantined.remove(hash);
@@ -443,14 +497,7 @@ impl Store {
         };
         write_allocations(&self.dir, inner)?;
 
-        let prev_cache = inner.cache.insert(
-            hash.to_string(),
-            CacheState {
-                state: MembershipState::Pending,
-                rate_limit: Some(rate_limit),
-                ..CacheState::default()
-            },
-        );
+        let prev_cache = inner.cache.insert(hash.to_string(), initial_cache);
         write_cache(&self.dir, inner)?;
 
         let Some(session) = inner.session.as_ref() else {
@@ -575,6 +622,22 @@ impl Store {
             .any(|r| awaits_confirmation(r))
     }
 
+    pub fn prepared_records(&self) -> Vec<Arc<MembershipRecord>> {
+        self.snapshot_arc()
+            .records
+            .values()
+            .filter(|r| !r.quarantined && r.cache.state == MembershipState::Prepared)
+            .map(Arc::clone)
+            .collect()
+    }
+
+    pub fn has_prepared(&self) -> bool {
+        self.snapshot_arc()
+            .records
+            .values()
+            .any(|r| !r.quarantined && r.cache.state == MembershipState::Prepared)
+    }
+
     pub fn refreshable_records(&self) -> Vec<Arc<MembershipRecord>> {
         self.snapshot_arc()
             .records
@@ -588,6 +651,25 @@ impl Store {
                             | MembershipState::Expired
                             | MembershipState::Unknown
                     )
+            })
+            .map(Arc::clone)
+            .collect()
+    }
+
+    pub fn adoptable_failed_records(&self) -> Vec<Arc<MembershipRecord>> {
+        let snap = self.snapshot_arc();
+        snap.records
+            .values()
+            .filter(|r| {
+                !r.quarantined
+                    && r.cache.state == MembershipState::Failed
+                    && r.cache.first_active_at.is_none()
+                    && !snap.records.values().any(|other| {
+                        !other.quarantined
+                            && other.cache.state.is_live()
+                            && other.identity.registry_id == r.identity.registry_id
+                            && other.identity.rln_identifier == r.identity.rln_identifier
+                    })
             })
             .map(Arc::clone)
             .collect()
@@ -668,6 +750,16 @@ impl Store {
                  register a fresh membership",
             ));
         }
+        let before_persisted = (
+            alloc.prune_floor,
+            alloc.epoch_size_sec,
+            alloc.allocations.len(),
+            alloc
+                .allocations
+                .iter()
+                .find(|a| a.rln_identifier == rln_identifier_hex && a.epoch == epoch)
+                .map(|a| a.used),
+        );
         let slot = reserve_slot(alloc, rln_identifier_hex, epoch, retain_floor, rate_limit)
             .map_err(|e| match e {
                 AllocError::BudgetExhausted => ApiError::new(
@@ -677,10 +769,71 @@ impl Store {
                 AllocError::EpochBelowFloor => floor_refusal(),
             })?;
         alloc.epoch_size_sec = epoch_size_sec;
-        let written = write_allocations(&self.dir, inner);
-        self.swap_snapshot(inner);
-        written?;
+        let after_persisted = (
+            alloc.prune_floor,
+            alloc.epoch_size_sec,
+            alloc.allocations.len(),
+            alloc
+                .allocations
+                .iter()
+                .find(|a| a.rln_identifier == rln_identifier_hex && a.epoch == epoch)
+                .map(|a| a.used),
+        );
+        if after_persisted != before_persisted {
+            let written = write_allocations(&self.dir, inner);
+            self.swap_snapshot(inner);
+            written?;
+        }
         Ok(slot)
+    }
+
+    pub fn release_message_id(
+        &self,
+        hash: &str,
+        rln_identifier_hex: &str,
+        epoch: u64,
+        message_id: u64,
+        rate_limit: u64,
+        epoch_size_sec: u64,
+    ) -> Result<u64, ApiError> {
+        let mut guard = crate::util::lock(&self.write);
+        let inner = &mut *guard;
+        if !inner
+            .sealed
+            .as_ref()
+            .is_some_and(|f| f.credentials.contains_key(hash))
+        {
+            return Err(ApiError::new(
+                ErrorKind::UnknownMembership,
+                "no such membership_hash",
+            ));
+        }
+        let quarantined =
+            inner.census_quarantined.contains(hash) || inner.keyed_quarantined.contains(hash);
+        reservation_guards(quarantined, inner.sections.get(hash), epoch_size_sec)?;
+        let Some(alloc) = inner.sections.get_mut(hash) else {
+            return Err(ApiError::new(
+                ErrorKind::UnknownMembership,
+                "no such membership_hash",
+            ));
+        };
+        release_slot(alloc, rln_identifier_hex, epoch, message_id).map_err(|e| match e {
+            ReleaseError::EpochBelowFloor => floor_refusal(),
+            ReleaseError::NotAllocated => ApiError::new(
+                ErrorKind::InvalidArgument,
+                "message_id was not allocated for this scope and epoch",
+            ),
+            ReleaseError::AlreadyReleased => ApiError::new(
+                ErrorKind::InvalidArgument,
+                "message_id was already released",
+            ),
+        })?;
+        Ok(remaining(
+            &alloc.allocations,
+            rln_identifier_hex,
+            epoch,
+            rate_limit,
+        ))
     }
 
     pub fn remaining_budget(
@@ -1060,6 +1213,7 @@ fn load_allocations(
                             rln_identifier: r.rln_identifier.clone(),
                             epoch: r.epoch,
                             used: r.used,
+                            freed: Vec::new(),
                         })
                         .collect(),
                     epoch_size_sec: section.epoch_size_sec,
@@ -1468,6 +1622,7 @@ mod tests {
 
     #[test]
     fn census_and_unlock_matrix() {
+        let _global = crate::lock(&crate::test_support::TEST_GLOBAL_LOCK);
         let _serial = crate::util::lock(&SERIAL);
         let dir = test_dir("census");
         let registry = format!("logos:local:{}", "cd".repeat(32));
@@ -1772,6 +1927,7 @@ mod tests {
 
     #[test]
     fn empty_store_verifier_flow() {
+        let _global = crate::lock(&crate::test_support::TEST_GLOBAL_LOCK);
         let _serial = crate::util::lock(&SERIAL);
         let dir = test_dir("verifier");
         let registry = format!("logos:local:{}", "ee".repeat(32));
@@ -1788,21 +1944,40 @@ mod tests {
             "provisioning is exactly one KDF run"
         );
         let uuid1 = uuid_of(&sealed_path);
+        let verifier1 = read_json(&sealed_path)["verifier"]
+            .as_str()
+            .unwrap()
+            .to_string();
         store.lock();
 
         let before = crypto::kdf_runs();
-        assert_eq!(store.unlock("pw2").unwrap(), 0);
+        let denied = store.unlock("pw2");
+        assert!(
+            matches!(denied, Err(e) if e.kind == ErrorKind::BadPassword),
+            "a provisioned empty store must reject a wrong password"
+        );
         assert_eq!(crypto::kdf_runs(), before + 1);
+        assert!(!store.is_unlocked());
         assert_eq!(
             uuid_of(&sealed_path),
             uuid1,
-            "re-provisioning must keep the uuid"
+            "failed unlock must keep the uuid"
         );
+        assert_eq!(
+            read_json(&sealed_path)["verifier"],
+            verifier1,
+            "failed unlock must not rewrite the verifier"
+        );
+
+        let before = crypto::kdf_runs();
+        assert_eq!(store.unlock("pw1").unwrap(), 0);
+        assert_eq!(crypto::kdf_runs(), before + 1);
+        assert_eq!(uuid_of(&sealed_path), uuid1);
 
         let hash = insert_membership(&store, &registry, &commitment);
         store.lock();
         let before = crypto::kdf_runs();
-        let denied = store.unlock("pw1");
+        let denied = store.unlock("pw2");
         assert!(matches!(denied, Err(e) if e.kind == ErrorKind::BadPassword));
         assert_eq!(
             crypto::kdf_runs(),
@@ -1810,7 +1985,7 @@ mod tests {
             "a verify is exactly one KDF run"
         );
         let before = crypto::kdf_runs();
-        assert_eq!(store.unlock("pw2").unwrap(), 1);
+        assert_eq!(store.unlock("pw1").unwrap(), 1);
         assert_eq!(crypto::kdf_runs(), before + 1);
         assert!(store.unseal_credential(&hash).is_ok());
 
@@ -2860,6 +3035,174 @@ mod tests {
         );
 
         store.close();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unlock_rejects_wrong_password_on_empty_store_without_disturbing_open_session() {
+        let _serial = crate::util::lock(&SERIAL);
+        let dir = test_dir("empty-session-intact");
+        let registry = format!("logos:local:{}", "ef".repeat(32));
+        let commitment = [0x63u8; 32];
+
+        let store = Store::open(dir.clone()).unwrap();
+        assert_eq!(store.unlock("owner-pw").unwrap(), 0);
+        assert!(store.is_unlocked());
+
+        let err = store.unlock("wrong-pw").unwrap_err();
+        assert_eq!(err.kind, ErrorKind::BadPassword);
+        assert!(store.is_unlocked(), "active session must stay open");
+        assert_eq!(
+            store.session_password().as_deref().map(String::as_str),
+            Some("owner-pw"),
+            "wrong password must not replace the owner's open session"
+        );
+
+        let hash = insert_membership(&store, &registry, &commitment);
+        store.lock();
+        assert_eq!(store.unlock("owner-pw").unwrap(), 1);
+        assert!(store.unseal_credential(&hash).is_ok());
+
+        store.close();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn insert_rejects_past_max_credentials_without_corrupting_store() {
+        let _serial = crate::util::lock(&SERIAL);
+        let dir = test_dir("max-credentials");
+        let registry = format!("logos:local:{}", "ee".repeat(32));
+
+        let store = Store::open(dir.clone()).unwrap();
+        store.unlock("pw").unwrap();
+        store.close();
+        drop(store);
+
+        let make_entry = |i: usize| -> ([u8; 32], String) {
+            let mut c = [0u8; 32];
+            c[..8].copy_from_slice(&(i as u64).to_le_bytes());
+            let hash = registry_id::membership_hash(&registry, &c);
+            (c, hash)
+        };
+
+        let mut sealed: SealedFile =
+            serde_json::from_str(&std::fs::read_to_string(dir.join(format::SEALED_FILE)).unwrap())
+                .unwrap();
+        let keys = derive_keys("pw", &sealed.kdf).unwrap();
+        let uuid: [u8; 16] = hex_to_vec(&sealed.store_uuid).unwrap().try_into().unwrap();
+        let mut sections = BTreeMap::new();
+        let mut section_macs = BTreeMap::new();
+
+        for i in 0..(format::MAX_CREDENTIALS - 1) {
+            let (commitment, hash) = make_entry(i);
+            let identity = identity_for(&registry, &commitment);
+            let cred = credential_for(&registry, &commitment);
+            let plaintext = credential_plaintext(&cred).unwrap();
+            let aad = format::credential_aad(&hash, &identity, &uuid);
+            let (nonce, ct) = crypto::seal(&keys.seal, &aad, &plaintext).unwrap();
+            sealed.credentials.insert(
+                hash.clone(),
+                SealedEntry {
+                    identity,
+                    nonce: bytes_to_hex(&nonce),
+                    ct: bytes_to_hex(&ct),
+                },
+            );
+            let mac = format::mac(
+                &keys.ledger,
+                &format::section_mac_payload(&hash, 0, 0, &[], &uuid),
+            );
+            section_macs.insert(hash.clone(), mac);
+            sections.insert(
+                hash,
+                Section {
+                    epoch_size_sec: 0,
+                    prune_floor: 0,
+                    allocations: Vec::new(),
+                    mac: bytes_to_hex(&mac),
+                },
+            );
+        }
+        let root_mac = format::mac(
+            &keys.ledger,
+            &format::root_mac_payload(&section_macs, &uuid),
+        );
+        let allocs = AllocationsFile {
+            format: format::FORMAT_ALLOCATIONS.to_string(),
+            version: format::FORMAT_VERSION,
+            store_uuid: sealed.store_uuid.clone(),
+            sections,
+            root_mac: bytes_to_hex(&root_mac),
+        };
+        fs::write_durable_json(&dir, format::SEALED_FILE, &sealed).unwrap();
+        fs::write_durable_json(&dir, format::ALLOCATIONS_FILE, &allocs).unwrap();
+
+        let store = Store::open(dir.clone()).unwrap();
+        assert_eq!(store.unlock("pw").unwrap(), format::MAX_CREDENTIALS - 1);
+
+        let (last_commitment, last_hash) = make_entry(format::MAX_CREDENTIALS - 1);
+        store
+            .insert(
+                &last_hash,
+                identity_for(&registry, &last_commitment),
+                &credential_for(&registry, &last_commitment),
+                100,
+            )
+            .expect("the 1024th credential must fit");
+        assert_eq!(store.epoch_size_bindings().len(), format::MAX_CREDENTIALS);
+
+        let sealed_before = std::fs::read(dir.join(format::SEALED_FILE)).unwrap();
+        let alloc_before = std::fs::read(dir.join(format::ALLOCATIONS_FILE)).unwrap();
+
+        let (over_commitment, over_hash) = make_entry(format::MAX_CREDENTIALS);
+        let err = store
+            .insert(
+                &over_hash,
+                identity_for(&registry, &over_commitment),
+                &credential_for(&registry, &over_commitment),
+                100,
+            )
+            .unwrap_err();
+        assert_eq!(err.kind, ErrorKind::Permanent);
+        assert!(
+            err.message.contains(&format!(
+                "keystore credential limit reached ({})",
+                format::MAX_CREDENTIALS
+            )),
+            "got: {}",
+            err.message
+        );
+        assert!(store.membership(&over_hash).is_none());
+        assert_eq!(store.epoch_size_bindings().len(), format::MAX_CREDENTIALS);
+        assert_eq!(
+            std::fs::read(dir.join(format::SEALED_FILE)).unwrap(),
+            sealed_before
+        );
+        assert_eq!(
+            std::fs::read(dir.join(format::ALLOCATIONS_FILE)).unwrap(),
+            alloc_before
+        );
+
+        let (first_commitment, first_hash) = make_entry(0);
+        store
+            .insert(
+                &first_hash,
+                identity_for(&registry, &first_commitment),
+                &credential_for(&registry, &first_commitment),
+                200,
+            )
+            .expect("re-inserting an existing hash at cap must still be allowed");
+
+        store.close();
+        drop(store);
+
+        let reopened = Store::open(dir.clone()).unwrap();
+        assert_eq!(
+            reopened.unlock("pw").unwrap(),
+            format::MAX_CREDENTIALS,
+            "all 1024 entries must survive reopen without quarantine or cap failure"
+        );
+        reopened.close();
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

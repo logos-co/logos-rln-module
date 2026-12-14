@@ -31,6 +31,7 @@ mod util;
 mod views;
 mod wallet_home;
 mod worker;
+mod zone;
 
 mod generated {
     #![allow(warnings)]
@@ -54,10 +55,10 @@ use membership_api::{
 };
 use proof_api::{
     generate_proof_impl, generate_proof_with, get_epoch_quota_impl, get_registry_parameters_impl,
-    validate_proof_impl, validate_proof_with, SignalArg,
+    release_message_id_impl, validate_proof_impl, validate_proof_with, SignalArg,
 };
-use register::register_impl;
-use scope::{backend_of, parse_registry};
+use register::{prepare_impl, register_impl};
+use scope::{backend_of, parse_registry, records_for_registry};
 use sealed_store::store::Store;
 use zeroize::Zeroize;
 
@@ -78,6 +79,66 @@ fn ok_json<T: serde::Serialize>(v: T) -> Result<serde_json::Value, ApiError> {
     serde_json::to_value(v).map_err(|e| ApiError::internal(format!("serialize reply: {e}")))
 }
 
+const MAX_EPOCH_SIZE_SEC: u64 = 86_400;
+const MAX_EPOCH_GAP: u64 = 128;
+
+fn caller_from_sdk() -> Option<logos_rust_sdk::LogosCaller> {
+    logos_rust_sdk::current_caller_json().map(|doc| logos_rust_sdk::LogosCaller::from_json(&doc))
+}
+
+fn require_caller(allowed: &[&str], method: &str) -> Result<(), ApiError> {
+    use logos_rust_sdk::LogosCaller;
+    let caller = match caller_from_sdk() {
+        Some(caller) => caller,
+        None => {
+            #[cfg(test)]
+            {
+                return Ok(());
+            }
+            #[cfg(not(test))]
+            {
+                LogosCaller::Unknown
+            }
+        }
+    };
+    let permitted = match &caller {
+        LogosCaller::HostAnchor => true,
+        LogosCaller::Module { name, .. } => allowed.contains(&name.as_str()),
+        LogosCaller::Unknown | LogosCaller::Derived { .. } | LogosCaller::Operator { .. } => false,
+    };
+    if permitted {
+        Ok(())
+    } else {
+        Err(ApiError::new(
+            ErrorKind::Permanent,
+            format!(
+                "caller '{}' is not allowed to call {method}",
+                caller.identity()
+            ),
+        ))
+    }
+}
+
+fn parse_optional_bounded_u64(
+    value: Option<&serde_json::Value>,
+    field: &str,
+    max: u64,
+    default: u64,
+) -> Result<u64, ApiError> {
+    match value {
+        None | Some(serde_json::Value::Null) => Ok(default),
+        Some(v) => v
+            .as_u64()
+            .filter(|&n| (1..=max).contains(&n))
+            .ok_or_else(|| {
+                ApiError::new(
+                    ErrorKind::InvalidArgument,
+                    format!("{field} must be an integer in 1..={max}"),
+                )
+            }),
+    }
+}
+
 static LIFECYCLE: Mutex<()> = Mutex::new(());
 
 fn start_impl(config_json: &str) -> Result<serde_json::Value, ApiError> {
@@ -93,19 +154,22 @@ fn start_impl(config_json: &str) -> Result<serde_json::Value, ApiError> {
     let epoch_size_sec = cfg
         .get("epoch_size_sec")
         .and_then(|x| x.as_u64())
-        .filter(|n| *n > 0)
+        .filter(|&n| (1..=MAX_EPOCH_SIZE_SEC).contains(&n))
         .ok_or_else(|| {
             ApiError::new(
                 ErrorKind::InvalidArgument,
-                "config_json.epoch_size_sec is required (a positive integer all \
-                 validators of the application share)",
+                format!(
+                    "config_json.epoch_size_sec is required (an integer in \
+                     1..={MAX_EPOCH_SIZE_SEC} all validators of the application share)"
+                ),
             )
         })?;
-    let max_epoch_gap = cfg
-        .get("max_epoch_gap")
-        .and_then(|x| x.as_u64())
-        .filter(|n| *n > 0)
-        .unwrap_or(DEFAULT_MAX_EPOCH_GAP);
+    let max_epoch_gap = parse_optional_bounded_u64(
+        cfg.get("max_epoch_gap"),
+        "config_json.max_epoch_gap",
+        MAX_EPOCH_GAP,
+        DEFAULT_MAX_EPOCH_GAP,
+    )?;
 
     let default_rate = cfg
         .get("rate_limit")
@@ -131,12 +195,14 @@ fn start_impl(config_json: &str) -> Result<serde_json::Value, ApiError> {
         max_epoch_gap: u64,
         rate_limit: u64,
         allocation: Option<Option<DelegatedOptions>>,
+        zone: Option<zone::ZonePeer>,
     }
 
     let (mut registries, mut per_registry) = config::registries_snapshot();
+    let mut tracked_registries = Vec::new();
+    let mut configured_registries: Vec<(registry_id::CanonicalRegistryId, u64)> = Vec::new();
     let mut track = |raw: &str, entry: Option<Entry>| {
         if let Ok(registry) = registry_id::parse(raw) {
-            roots::track(&registry);
             let entry = match entry {
                 Some(entry) => Some(entry),
                 None if per_registry.contains_key(&registry.canonical) => None,
@@ -145,9 +211,11 @@ fn start_impl(config_json: &str) -> Result<serde_json::Value, ApiError> {
                     max_epoch_gap,
                     rate_limit: default_rate,
                     allocation: default_allocation.clone(),
+                    zone: None,
                 }),
             };
             if let Some(entry) = entry {
+                let new_epoch_size_sec = entry.epoch_size_sec;
                 per_registry.insert(
                     registry.canonical.clone(),
                     RegistryConfig {
@@ -155,12 +223,35 @@ fn start_impl(config_json: &str) -> Result<serde_json::Value, ApiError> {
                         max_epoch_gap: entry.max_epoch_gap,
                         rate_limit: entry.rate_limit,
                         allocator: allocator_on(&entry.allocation, &registry),
+                        zone: entry.zone,
                     },
                 );
+                if let Some((_, size)) = configured_registries
+                    .iter_mut()
+                    .find(|(r, _)| r.canonical == registry.canonical)
+                {
+                    *size = new_epoch_size_sec;
+                } else {
+                    configured_registries.push((registry.clone(), new_epoch_size_sec));
+                }
+            } else {
+                // Keep existing per-registry overrides on a bare-string entry,
+                // but still validate the caller's top-level epoch_size_sec
+                // against any bound live membership so in-process and
+                // post-restart calls refuse conflicting changes consistently.
+                if let Some((_, size)) = configured_registries
+                    .iter_mut()
+                    .find(|(r, _)| r.canonical == registry.canonical)
+                {
+                    *size = epoch_size_sec;
+                } else {
+                    configured_registries.push((registry.clone(), epoch_size_sec));
+                }
             }
             if !registries.contains(&registry.canonical) {
-                registries.push(registry.canonical);
+                registries.push(registry.canonical.clone());
             }
+            tracked_registries.push(registry);
         }
     };
     if let Some(arr) = cfg.get("registries").and_then(|x| x.as_array()) {
@@ -174,17 +265,34 @@ fn start_impl(config_json: &str) -> Result<serde_json::Value, ApiError> {
                         .unwrap_or_default();
                     let positive =
                         |key: &str| o.get(key).and_then(|x| x.as_u64()).filter(|n| *n > 0);
+                    let reg_epoch_size = parse_optional_bounded_u64(
+                        o.get("epoch_size_sec"),
+                        &format!("registries[{raw}].epoch_size_sec"),
+                        MAX_EPOCH_SIZE_SEC,
+                        epoch_size_sec,
+                    )?;
+                    let reg_max_gap = parse_optional_bounded_u64(
+                        o.get("max_epoch_gap"),
+                        &format!("registries[{raw}].max_epoch_gap"),
+                        MAX_EPOCH_GAP,
+                        max_epoch_gap,
+                    )?;
                     let allocation = match o.get("allocator") {
                         None => default_allocation.clone(),
                         stated => allocation_in(stated, &format!("registries[{raw}].allocator"))?,
                     };
+                    let zone = zone::ZonePeer::from_block(
+                        o.get("zone"),
+                        &format!("registries[{raw}].zone"),
+                    )?;
                     track(
                         raw,
                         Some(Entry {
-                            epoch_size_sec: positive("epoch_size_sec").unwrap_or(epoch_size_sec),
-                            max_epoch_gap: positive("max_epoch_gap").unwrap_or(max_epoch_gap),
+                            epoch_size_sec: reg_epoch_size,
+                            max_epoch_gap: reg_max_gap,
                             rate_limit: positive("rate_limit").unwrap_or(default_rate),
                             allocation,
+                            zone,
                         }),
                     );
                 }
@@ -196,6 +304,23 @@ fn start_impl(config_json: &str) -> Result<serde_json::Value, ApiError> {
     let overrides_view = (!per_registry.is_empty())
         .then(|| serde_json::to_value(&per_registry).unwrap_or(serde_json::Value::Null));
     if let Some(store) = sealed_store::store::current() {
+        for (parsed, new_epoch_size_sec) in &configured_registries {
+            for r in records_for_registry(&store, parsed) {
+                if !r.quarantined
+                    && r.cache.state.is_live()
+                    && r.alloc.epoch_size_sec != 0
+                    && r.alloc.epoch_size_sec != *new_epoch_size_sec
+                {
+                    return Err(ApiError::new(
+                        ErrorKind::InvalidArgument,
+                        format!(
+                            "cannot change epoch_size_sec for {} from {} to {new_epoch_size_sec} while a bound live membership exists",
+                            parsed.canonical, r.alloc.epoch_size_sec
+                        ),
+                    ));
+                }
+            }
+        }
         for record in store.epoch_size_bindings() {
             let registry = &record.identity.registry_id;
             let parsed = registry_id::parse(registry);
@@ -212,6 +337,9 @@ fn start_impl(config_json: &str) -> Result<serde_json::Value, ApiError> {
                 );
             }
         }
+    }
+    for registry in &tracked_registries {
+        roots::track(registry);
     }
     let warm_roots = !registries.is_empty();
     let provision = cfg
@@ -298,7 +426,7 @@ impl RlnModule for RlnModuleImpl {
                 &ctx.instance_persistence_path,
             ));
             if let Some(store) = sealed_store::store::current() {
-                if store.has_pending() {
+                if store.has_pending() || store.has_prepared() {
                     poller::ensure_running();
                 }
                 keychain::lazy_auto_unlock();
@@ -348,6 +476,14 @@ impl RlnModule for RlnModuleImpl {
         ))
     }
 
+    fn prepare_membership(&self, registry_id: String, rln_identifier_hex: String) -> String {
+        reply(prepare_impl(
+            self.store(),
+            &registry_id,
+            &rln_identifier_hex,
+        ))
+    }
+
     fn ensure_membership(&self, registry_id: String, options_json: String) -> String {
         reply(ensure_membership_impl(
             self.store(),
@@ -392,10 +528,10 @@ impl RlnModule for RlnModuleImpl {
                     "leaf_index must be non-negative",
                 ));
             }
-            Ok(backend
-                .tree
-                .merkle_proof(&registry, leaf_index as u64)?
-                .to_wire())
+            let proof = backend.tree.merkle_proof(&registry, leaf_index as u64)?;
+            proof.check(None)?;
+            let window = roots::holding(&registry, &proof.root, backend.tree)?;
+            Ok(proof.to_wire(&window))
         })())
     }
 
@@ -403,10 +539,8 @@ impl RlnModule for RlnModuleImpl {
         reply((|| {
             let registry = parse_registry(&registry_id)?;
             let backend = backend_of(&registry)?;
-            let roots: Vec<String> = backend
-                .tree
-                .valid_roots(&registry)?
-                .lifted()
+            roots::track(&registry);
+            let roots: Vec<String> = roots::refresh_with(&registry, backend.tree)?
                 .iter()
                 .map(|r| registry_id::bytes_to_hex(r))
                 .collect();
@@ -494,6 +628,22 @@ impl RlnModule for RlnModuleImpl {
         ))
     }
 
+    fn release_message_id(
+        &self,
+        registry_id: String,
+        rln_identifier_hex: String,
+        epoch: i64,
+        message_id: i64,
+    ) -> Result<serde_json::Value, String> {
+        reply_result(release_message_id_impl(
+            self.store(),
+            &registry_id,
+            &rln_identifier_hex,
+            epoch,
+            message_id,
+        ))
+    }
+
     fn get_registry_parameters(
         &self,
         registry_id: String,
@@ -506,11 +656,17 @@ impl RlnModule for RlnModuleImpl {
     }
 
     fn start(&self, config_json: String) -> Result<serde_json::Value, String> {
-        reply_result(start_impl(&config_json))
+        reply_result((|| {
+            require_caller(&["delivery_module", "rln_module"], "start")?;
+            start_impl(&config_json)
+        })())
     }
 
     fn stop(&self) -> Result<serde_json::Value, String> {
-        reply_result(stop_impl())
+        reply_result((|| {
+            require_caller(&["delivery_module", "rln_module"], "stop")?;
+            stop_impl()
+        })())
     }
 }
 
@@ -848,5 +1004,304 @@ mod tests {
         stop_impl().unwrap();
         crate::config::reset_config_for_test();
         worker::reset_for_test();
+    }
+
+    #[allow(
+        unsafe_code,
+        reason = "test-only RAII push/pop around logos_rust_sdk::set_call_caller C ABI helper"
+    )]
+    struct CallerGuard;
+
+    impl CallerGuard {
+        #[allow(
+            unsafe_code,
+            reason = "test-only push around logos_rust_sdk::set_call_caller"
+        )]
+        fn push(doc: &str) -> Self {
+            let c = std::ffi::CString::new(doc).unwrap();
+            // SAFETY: `c.as_ptr()` is a valid NUL-terminated C string for the call duration.
+            unsafe { logos_rust_sdk::set_call_caller(c.as_ptr()) };
+            Self
+        }
+    }
+
+    impl Drop for CallerGuard {
+        #[allow(
+            unsafe_code,
+            reason = "test-only pop around logos_rust_sdk::set_call_caller"
+        )]
+        fn drop(&mut self) {
+            // SAFETY: Passing NULL pops the innermost caller frame on this thread.
+            unsafe { logos_rust_sdk::set_call_caller(std::ptr::null()) };
+        }
+    }
+
+    #[test]
+    fn start_and_stop_enforce_caller_allowlist() {
+        let _serial = crate::lock(&TEST_GLOBAL_LOCK);
+        reset_config_for_test();
+        worker::reset_for_test();
+        let imp = RlnModuleImpl::default();
+        let cfg = r#"{"epoch_size_sec": 600, "provision": false}"#.to_string();
+
+        for allowed in [
+            r#"{"kind":"module","name":"delivery_module"}"#,
+            r#"{"kind":"module","name":"rln_module"}"#,
+            r#"{"kind":"host"}"#,
+        ] {
+            let _caller = CallerGuard::push(allowed);
+            let started = imp.start(cfg.clone()).unwrap();
+            assert_eq!(started["started"], serde_json::json!(true), "{allowed}");
+            assert!(!worker::is_stopped(), "{allowed}");
+            let stopped = imp.stop().unwrap();
+            assert_eq!(stopped["stopped"], serde_json::json!(true), "{allowed}");
+            assert!(worker::is_stopped(), "{allowed}");
+        }
+
+        for denied in [
+            r#"{"kind":"unknown"}"#,
+            r#"{"kind":"module","name":"evil_module"}"#,
+            r#"{"kind":"derived","parent":"delivery_module","leaf":"ui"}"#,
+            r#"{"kind":"operator","name":"ops"}"#,
+        ] {
+            let _caller = CallerGuard::push(denied);
+            let err = imp.start(cfg.clone()).unwrap_err();
+            assert!(err.contains(r#""kind":"permanent""#), "{denied}: {err}");
+            assert!(
+                err.contains("is not allowed to call start"),
+                "{denied}: {err}"
+            );
+            assert!(worker::is_stopped(), "{denied} must not start workers");
+
+            let err = imp.stop().unwrap_err();
+            assert!(err.contains(r#""kind":"permanent""#), "{denied}: {err}");
+            assert!(
+                err.contains("is not allowed to call stop"),
+                "{denied}: {err}"
+            );
+        }
+
+        {
+            let _allowed = CallerGuard::push(r#"{"kind":"module","name":"delivery_module"}"#);
+            imp.start(cfg).unwrap();
+        }
+        {
+            let _denied = CallerGuard::push(r#"{"kind":"module","name":"evil_module"}"#);
+            let err = imp.stop().unwrap_err();
+            assert!(err.contains("is not allowed to call stop"), "{err}");
+            assert!(
+                !worker::is_stopped(),
+                "a refused stop must leave running workers active"
+            );
+        }
+
+        stop_impl().unwrap();
+        reset_config_for_test();
+        worker::reset_for_test();
+    }
+
+    #[test]
+    fn start_rejects_out_of_bounds_and_non_integer_epoch_config() {
+        let _serial = crate::lock(&TEST_GLOBAL_LOCK);
+        reset_config_for_test();
+        worker::reset_for_test();
+        let reg = format!("logos:local:{}", "e1".repeat(32));
+
+        for bad in [
+            serde_json::json!({"epoch_size_sec": 0}),
+            serde_json::json!({"epoch_size_sec": MAX_EPOCH_SIZE_SEC + 1}),
+            serde_json::json!({"epoch_size_sec": -1}),
+            serde_json::json!({"epoch_size_sec": 600.5}),
+            serde_json::json!({"epoch_size_sec": "600"}),
+            serde_json::json!({"epoch_size_sec": null}),
+            serde_json::json!({"epoch_size_sec": 600, "max_epoch_gap": 0}),
+            serde_json::json!({"epoch_size_sec": 600, "max_epoch_gap": MAX_EPOCH_GAP + 1}),
+            serde_json::json!({"epoch_size_sec": 600, "max_epoch_gap": -1}),
+            serde_json::json!({"epoch_size_sec": 600, "max_epoch_gap": 1.5}),
+            serde_json::json!({"epoch_size_sec": 600, "max_epoch_gap": "2"}),
+            serde_json::json!({
+                "epoch_size_sec": 600,
+                "registries": [{"registry_id": reg, "epoch_size_sec": 0}],
+            }),
+            serde_json::json!({
+                "epoch_size_sec": 600,
+                "registries": [{"registry_id": reg, "epoch_size_sec": MAX_EPOCH_SIZE_SEC + 1}],
+            }),
+            serde_json::json!({
+                "epoch_size_sec": 600,
+                "registries": [{"registry_id": reg, "epoch_size_sec": "60"}],
+            }),
+            serde_json::json!({
+                "epoch_size_sec": 600,
+                "registries": [{"registry_id": reg, "max_epoch_gap": 0}],
+            }),
+            serde_json::json!({
+                "epoch_size_sec": 600,
+                "registries": [{"registry_id": reg, "max_epoch_gap": MAX_EPOCH_GAP + 1}],
+            }),
+            serde_json::json!({
+                "epoch_size_sec": 600,
+                "registries": [{"registry_id": reg, "max_epoch_gap": 1.5}],
+            }),
+        ] {
+            let err = start_impl(&bad.to_string()).unwrap_err();
+            assert_eq!(
+                err.kind,
+                ErrorKind::InvalidArgument,
+                "{bad}: {}",
+                err.message
+            );
+        }
+
+        let ok = start_impl(
+            &serde_json::json!({
+                "epoch_size_sec": MAX_EPOCH_SIZE_SEC,
+                "max_epoch_gap": MAX_EPOCH_GAP,
+                "provision": false,
+                "registries": [{"registry_id": reg, "epoch_size_sec": null, "max_epoch_gap": null}],
+            })
+            .to_string(),
+        )
+        .unwrap();
+        assert_eq!(ok["epoch_size_sec"], MAX_EPOCH_SIZE_SEC);
+        assert_eq!(ok["max_epoch_gap"], MAX_EPOCH_GAP);
+        assert_eq!(
+            epoch_params_for(&reg).unwrap(),
+            (MAX_EPOCH_SIZE_SEC, MAX_EPOCH_GAP)
+        );
+
+        stop_impl().unwrap();
+        reset_config_for_test();
+        worker::reset_for_test();
+    }
+
+    #[test]
+    fn start_refuses_changing_epoch_size_sec_with_bound_live_membership() {
+        let _serial = crate::lock(&TEST_GLOBAL_LOCK);
+        reset_config_for_test();
+        worker::reset_for_test();
+        let dir = std::env::temp_dir().join(format!("rln-epoch-guard-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (_imp, store) = crate::test_support::imp_with_store(dir.clone());
+        store.unlock("pw").unwrap();
+
+        let reg_live = format!("logos:local:{}", "aa".repeat(32));
+        let reg_expired = format!("logos:local:{}", "bb".repeat(32));
+        let reg_other = format!("logos:local:{}", "cc".repeat(32));
+
+        start_impl(
+            &serde_json::json!({
+                "epoch_size_sec": 600,
+                "provision": false,
+                "registries": [reg_live, reg_expired],
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let live_hash = registry_id::membership_hash(&reg_live, &[0x11u8; 32]);
+        crate::test_support::seed_membership(
+            &store,
+            &live_hash,
+            &reg_live,
+            &"11".repeat(32),
+            &"aa".repeat(32),
+            &"f1".repeat(32),
+            crate::lifecycle::MembershipState::Active,
+            1,
+            100,
+        );
+        store
+            .reserve_message_id(&live_hash, &"aa".repeat(32), 10, 9, 5, 600)
+            .unwrap();
+
+        let expired_hash = registry_id::membership_hash(&reg_expired, &[0x22u8; 32]);
+        crate::test_support::seed_membership(
+            &store,
+            &expired_hash,
+            &reg_expired,
+            &"22".repeat(32),
+            &"bb".repeat(32),
+            &"f2".repeat(32),
+            crate::lifecycle::MembershipState::Active,
+            2,
+            100,
+        );
+        store
+            .reserve_message_id(&expired_hash, &"bb".repeat(32), 10, 9, 5, 600)
+            .unwrap();
+        store
+            .update_cache(&expired_hash, |c| {
+                c.state = crate::lifecycle::MembershipState::Expired
+            })
+            .unwrap();
+
+        let same = start_impl(
+            &serde_json::json!({
+                "epoch_size_sec": 600,
+                "provision": false,
+                "registries": [{"registry_id": reg_live, "epoch_size_sec": 600, "max_epoch_gap": 2}],
+            })
+            .to_string(),
+        )
+        .unwrap();
+        assert_eq!(same["started"], serde_json::json!(true));
+        assert_eq!(epoch_params_for(&reg_live).unwrap(), (600, 2));
+
+        for cfg in [
+            serde_json::json!({
+                "epoch_size_sec": 300,
+                "provision": false,
+                "registries": [{"registry_id": reg_live, "epoch_size_sec": 300}],
+            }),
+            serde_json::json!({
+                "epoch_size_sec": 300,
+                "provision": false,
+                "registries": [{"registry_id": reg_live}],
+            }),
+            serde_json::json!({
+                "epoch_size_sec": 300,
+                "provision": false,
+                "registries": [reg_live],
+            }),
+        ] {
+            let err = start_impl(&cfg.to_string()).unwrap_err();
+            assert_eq!(err.kind, ErrorKind::InvalidArgument);
+            assert!(
+                err.message.contains(&format!(
+                    "cannot change epoch_size_sec for {reg_live} from 600 to 300"
+                )),
+                "got: {}",
+                err.message
+            );
+            assert_eq!(
+                epoch_params_for(&reg_live).unwrap(),
+                (600, 2),
+                "refused start must not commit config changes"
+            );
+        }
+
+        let other_ok = start_impl(
+            &serde_json::json!({
+                "epoch_size_sec": 120,
+                "provision": false,
+                "registries": [
+                    {"registry_id": reg_expired, "epoch_size_sec": 120},
+                    {"registry_id": reg_other, "epoch_size_sec": 30},
+                ],
+            })
+            .to_string(),
+        )
+        .unwrap();
+        assert_eq!(other_ok["started"], serde_json::json!(true));
+        assert_eq!(epoch_params_for(&reg_live).unwrap(), (600, 2));
+        assert_eq!(epoch_params_for(&reg_expired).unwrap(), (120, 1));
+        assert_eq!(epoch_params_for(&reg_other).unwrap(), (30, 1));
+
+        stop_impl().unwrap();
+        sealed_store::store::publish(None);
+        reset_config_for_test();
+        worker::reset_for_test();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

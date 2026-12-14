@@ -11,7 +11,7 @@ struct CachedPath {
     path_indices: Vec<u8>,
     leaf_index: u64,
     version: u64,
-    /// Lifted Merkle root from the registry. Absent when a test planted the
+    /// The root the zone's path hashes to. Absent when a test planted the
     /// path; generate_proof then skips the accepted-root check.
     root: Option<[u8; 32]>,
 }
@@ -63,28 +63,36 @@ fn claim_version(hash: &str) -> u64 {
     slot.next_version
 }
 
-/// Fetch and adopt roots, but do not publish. The caller warms the partial
-/// against this path, then `publish_path`, so proofs keep hitting the previous
-/// path during the build.
+/// Fetch the zone's path for `leaf_index` and check it, but do not publish.
+/// A path is prepared only when it has the circuit's depth, its bits spell
+/// the leaf index, its leaf is `leaf` (the membership's own rate
+/// commitment), it hashes to its root, and that root is in the valid-root
+/// window. The caller warms the partial against this path, then
+/// `publish_path`, so proofs keep hitting the previous path during the build.
 pub(crate) fn fetch_path(
     registry: &CanonicalRegistryId,
     hash: &str,
     leaf_index: u64,
+    leaf: &[u8; 32],
     tree: &dyn TreeSource,
 ) -> Result<PreparedPath, ApiError> {
     let version = claim_version(hash);
-    let witness = tree.merkle_proof(registry, leaf_index)?.lifted();
-    match witness.window {
-        Some(window) => crate::roots::adopt(&registry.canonical, window),
-        None => crate::roots::admit(&registry.canonical, witness.root),
-    }
+    let proof = tree.merkle_proof(registry, leaf_index)?;
+    proof.check(Some(leaf))?;
+    crate::roots::holding(registry, &proof.root, tree)?;
     Ok(PreparedPath {
-        path_elements_hex: witness.path_elements_hex,
-        path_indices: witness.path_indices,
+        path_elements_hex: proof.path_elements_hex(),
+        path_indices: proof.path_indices,
         leaf_index,
         version,
-        root: Some(witness.root),
+        root: Some(proof.root),
     })
+}
+
+/// A membership's leaf, `poseidon(id_commitment, rate_limit)`.
+pub(crate) fn member_leaf(id_commitment_hex: &str, rate_limit: u64) -> Result<[u8; 32], ApiError> {
+    crate::proof::rate_commitment(id_commitment_hex, rate_limit)
+        .map_err(|e| ApiError::internal(format!("membership's rate commitment: {e:?}")))
 }
 
 /// Publish `prepared` unless a newer generation is already visible.
@@ -114,9 +122,10 @@ pub(crate) fn fill_path_cache(
     registry: &CanonicalRegistryId,
     hash: &str,
     leaf_index: u64,
+    leaf: &[u8; 32],
     tree: &dyn TreeSource,
 ) -> Result<(), ApiError> {
-    let prepared = fetch_path(registry, hash, leaf_index, tree)?;
+    let prepared = fetch_path(registry, hash, leaf_index, leaf, tree)?;
     publish_path(hash, prepared);
     Ok(())
 }
@@ -166,36 +175,76 @@ pub(crate) fn set_rooted_path_for_test(
 mod tests {
     use super::*;
 
+    use crate::provider::fake::FakeTree;
+    use crate::test_support::{roots_reply, TestTree};
+
+    fn zone(tree: &TestTree, index: u64, window: &[[u8; 32]]) -> FakeTree {
+        let roots: Vec<([u8; 32], bool)> = window.iter().map(|r| (*r, false)).collect();
+        FakeTree {
+            proof: Some(tree.proof_reply(index)),
+            roots: Some(roots_reply(&roots)),
+        }
+    }
+
     #[test]
-    fn a_proof_without_valid_roots_admits_its_root() {
-        use crate::provider::fake::FakeTree;
-        let _serial = lock(&crate::test_support::TEST_GLOBAL_LOCK);
-        let registry = crate::registry_id::parse("fakens:local:admit-path").unwrap();
-        let proof = serde_json::json!({
-            "depth": 2, "leaf": "aa".repeat(32), "leaf_index": 3,
-            "path_elements": ["cc".repeat(32), "dd".repeat(32)], "path_indices": [1, 0],
-            "root": "bb".repeat(32),
-        });
-        let expected = crate::tree::MerkleProof::from_provider_json(&proof)
-            .unwrap()
-            .lifted()
-            .root;
-        let tree = FakeTree {
-            proof: Some(proof),
-            roots: None,
-        };
-        crate::roots::adopt(&registry.canonical, (1..=5).map(|n| [n; 32]).collect());
+    fn a_checked_path_is_cached_with_its_root() {
+        let registry = crate::registry_id::parse("fakens:local:path-checked").unwrap();
+        let leaf = TestTree::leaf(7, 100);
+        let tree = TestTree::new(&[(3, leaf), (2, TestTree::leaf(8, 100))]);
+        let older = TestTree::new(&[(3, leaf)]).root();
 
-        fill_path_cache(&registry, "path-cache-test-admit", 3, &tree).expect("proof cached");
+        fill_path_cache(
+            &registry,
+            "path-cache-test-checked",
+            3,
+            &leaf,
+            &zone(&tree, 3, &[tree.root(), older]),
+        )
+        .expect("proof cached");
 
-        let window = crate::roots::window(&registry.canonical).expect("window kept");
-        assert_eq!(window.len(), 5);
-        assert_eq!((window[0], window[1]), (expected, [1; 32]));
-        let served = hit("path-cache-test-admit", 3).expect("path served");
+        let served = hit("path-cache-test-checked", 3).expect("path served");
+        assert_eq!(served.root, Some(tree.root()));
+        assert_eq!(served.path_indices, tree.path(3).1);
         assert_eq!(
-            served.root,
-            Some(expected),
-            "the slot keeps the lifted root"
+            crate::roots::window(&registry.canonical),
+            Some(vec![tree.root(), older]),
+            "the root was looked up in the zone's window"
+        );
+    }
+
+    #[test]
+    fn a_path_that_fails_a_check_is_never_cached() {
+        let registry = crate::registry_id::parse("fakens:local:path-refused").unwrap();
+        let leaf = TestTree::leaf(7, 100);
+        let tree = TestTree::new(&[(3, leaf), (2, TestTree::leaf(8, 100))]);
+        let hash = "path-cache-test-refused";
+
+        let mut bent = zone(&tree, 3, &[tree.root()]);
+        bent.proof.as_mut().unwrap()["proof"]["path_elements"][0] =
+            serde_json::json!(crate::registry_id::bytes_to_hex(&TestTree::leaf(9, 9)));
+        let e = fill_path_cache(&registry, hash, 3, &leaf, &bent).unwrap_err();
+        assert!(e.message.contains("not to its root"), "{}", e.message);
+
+        let other_member =
+            fill_path_cache(&registry, hash, 2, &leaf, &zone(&tree, 2, &[tree.root()]))
+                .unwrap_err();
+        assert!(
+            other_member
+                .message
+                .contains("not this membership's rate commitment"),
+            "{}",
+            other_member.message
+        );
+
+        let outside = TestTree::new(&[(3, leaf)]).root();
+        let e =
+            fill_path_cache(&registry, hash, 3, &leaf, &zone(&tree, 3, &[outside])).unwrap_err();
+        assert_eq!(e.kind, crate::error::ErrorKind::NotReady);
+        assert!(e.message.contains("accepted-root window"), "{}", e.message);
+
+        assert!(
+            hit(hash, 3).is_none() && hit(hash, 2).is_none(),
+            "nothing was cached"
         );
     }
 

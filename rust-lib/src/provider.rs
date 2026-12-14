@@ -9,7 +9,7 @@ use crate::generated::membership_allocation_client_module::MembershipAllocationC
 use crate::generated::rln_lez_module::RlnLezModuleClient;
 use crate::lifecycle::MembershipState;
 use crate::registry_id::CanonicalRegistryId;
-use crate::tree::{MerkleProof, RootSet, TreeSource};
+use crate::tree::TreeSource;
 use crate::util::lock;
 
 const TARGET_MODULE: &str = "rln_lez_module";
@@ -55,7 +55,10 @@ fn await_reply<T: Send + 'static>(
             Err(provider_failure(method))
         }
         Err(_) => {
-            eprintln!("membership provider: {method}: reply channel timed out");
+            eprintln!(
+                "membership provider: {method}: reply channel timed out ({}s limit)",
+                (timeout + REPLY_MARGIN).as_secs()
+            );
             Err(provider_failure(method))
         }
     }
@@ -248,7 +251,7 @@ pub(crate) fn select_networks(tracked: &[String]) {
     }
 }
 
-pub(crate) const ALLOCATION_REQUEST_TIMEOUT: Duration = Duration::from_secs(340);
+pub(crate) const ALLOCATION_REQUEST_TIMEOUT: Duration = Duration::from_secs(510);
 
 fn allocation_client() -> &'static MembershipAllocationClientModuleClient {
     LazyLock::force(&ALLOCATION_CLIENT)
@@ -276,7 +279,8 @@ pub(crate) const ALLOCATOR_DISCOVER_TIMEOUT: Duration = Duration::from_secs(130)
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum DiscoverReply {
     Listed {
-        candidates: usize,
+        /// The reply's `[{peerId, addrs}]`, verbatim: a `request` right after takes them back.
+        candidates: Vec<serde_json::Value>,
         joined: bool,
         peers: u64,
     },
@@ -302,7 +306,7 @@ impl DiscoverReply {
         }
         let listed = || {
             Some(DiscoverReply::Listed {
-                candidates: v.get("candidates")?.as_array()?.len(),
+                candidates: v.get("candidates")?.as_array()?.clone(),
                 joined: v.get("joined")?.as_bool()?,
                 peers: v.get("peers")?.as_u64()?,
             })
@@ -341,6 +345,69 @@ pub(crate) fn allocator_discover_async(
         }),
     )?;
     DiscoverReply::from_reply(&raw)
+}
+
+/// The allocation client answers a zone query within 8 s.
+pub(crate) const ZONE_QUERY_TIMEOUT: Duration = Duration::from_secs(12);
+
+#[derive(Clone, Copy)]
+pub(crate) enum ZoneMethod {
+    Roots,
+    MerkleProof,
+}
+
+impl ZoneMethod {
+    fn name(self) -> &'static str {
+        match self {
+            ZoneMethod::Roots => "zone_roots",
+            ZoneMethod::MerkleProof => "zone_merkle_proof",
+        }
+    }
+}
+
+/// One zone query through membership_allocation_client_module: its reply,
+/// a refusal (`{kind, …}`) included, as JSON.
+pub(crate) fn zone_query(
+    method: ZoneMethod,
+    args: &serde_json::Value,
+) -> Result<serde_json::Value, ApiError> {
+    let name = method.name();
+    let parse = |raw: &str| {
+        serde_json::from_str(raw).map_err(|e| {
+            ApiError::new(
+                ErrorKind::ProviderFailure,
+                format!("membership_allocation_client_module.{name} reply parse: {e}"),
+            )
+        })
+    };
+    #[cfg(test)]
+    if let Some(zone) = lock(&crate::test_support::INSTALLED_ZONE).as_ref() {
+        return parse(&zone(name, args)?);
+    }
+    let client = allocation_client();
+    let args_json = args.to_string();
+    let unanswered = || {
+        ApiError::new(
+            ErrorKind::ProviderFailure,
+            format!(
+                "membership_allocation_client_module.{name} gave no reply \
+                 (the module is not loaded, or older than 0.4.0)"
+            ),
+        )
+    };
+    let raw = await_reply(name, ZONE_QUERY_TIMEOUT, |done| match method {
+        ZoneMethod::Roots => {
+            client.zone_roots_async_with_timeout(&args_json, ZONE_QUERY_TIMEOUT, done)
+        }
+        ZoneMethod::MerkleProof => {
+            client.zone_merkle_proof_async_with_timeout(&args_json, ZONE_QUERY_TIMEOUT, done)
+        }
+    })
+    .map_err(|_| unanswered())?;
+    if raw.is_empty() {
+        return Err(unanswered());
+    }
+    parse(&raw)
 }
 
 pub(crate) struct ProviderMembership {
@@ -443,7 +510,7 @@ static LEZ_RLN: LezRlnProvider = LezRlnProvider;
 pub(crate) fn backend_for(namespace: &str) -> Option<Backend> {
     match namespace {
         "logos" => Some(Backend {
-            tree: &LEZ_RLN,
+            tree: &crate::zone::ZONE,
             registry: &LEZ_RLN,
             payer: &LEZ_RLN,
         }),
@@ -637,65 +704,10 @@ impl Payer for LezRlnProvider {
     }
 }
 
-impl TreeSource for LezRlnProvider {
-    fn merkle_proof(
-        &self,
-        registry: &CanonicalRegistryId,
-        leaf_index: u64,
-    ) -> Result<MerkleProof, ApiError> {
-        ensure_network(registry)?;
-        let client = lez_client();
-        let indices = format!("[{leaf_index}]");
-        let raw = read_reply(
-            "get_merkle_proofs",
-            await_reply("get_merkle_proofs", READ_TIMEOUT, |done| {
-                client.get_merkle_proofs_async_with_timeout(
-                    &registry.account,
-                    &indices,
-                    READ_TIMEOUT,
-                    done,
-                )
-            }),
-        )
-        .map_err(|e| explained(self, registry, e))?;
-        let v: serde_json::Value = serde_json::from_str(&raw).map_err(|e| {
-            ApiError::new(
-                ErrorKind::ProviderFailure,
-                format!("proofs reply parse: {e}"),
-            )
-        })?;
-        let first = v.as_array().and_then(|arr| arr.first()).ok_or_else(|| {
-            ApiError::new(
-                ErrorKind::ProviderFailure,
-                "empty proof array (leaf out of range?)",
-            )
-        })?;
-        MerkleProof::from_provider_json(first)
-    }
-
-    fn valid_roots(&self, registry: &CanonicalRegistryId) -> Result<RootSet, ApiError> {
-        ensure_network(registry)?;
-        let client = lez_client();
-        let raw = read_reply(
-            "get_valid_roots",
-            await_reply("get_valid_roots", READ_TIMEOUT, |done| {
-                client.get_valid_roots_async_with_timeout(&registry.account, READ_TIMEOUT, done)
-            }),
-        )
-        .map_err(|e| explained(self, registry, e))?;
-        let parsed: serde_json::Value = serde_json::from_str(&raw).map_err(|e| {
-            ApiError::new(
-                ErrorKind::ProviderFailure,
-                format!("roots reply parse: {e}"),
-            )
-        })?;
-        RootSet::from_provider_json(&parsed)
-    }
-}
-
 #[cfg(test)]
 pub(crate) mod fake {
     use super::*;
+    use crate::tree::{MerkleProof, ZoneRoot};
 
     fn unanswered(what: &str) -> ApiError {
         ApiError::new(
@@ -704,6 +716,8 @@ pub(crate) mod fake {
         )
     }
 
+    /// Canned allocation-client replies to `zone_merkle_proof` and
+    /// `zone_roots`, read as the zone source reads them.
     #[derive(Default)]
     pub(crate) struct FakeTree {
         pub proof: Option<serde_json::Value>,
@@ -711,20 +725,21 @@ pub(crate) mod fake {
     }
 
     impl TreeSource for FakeTree {
-        fn merkle_proof(&self, _: &CanonicalRegistryId, _: u64) -> Result<MerkleProof, ApiError> {
-            MerkleProof::from_provider_json(
+        fn merkle_proof(
+            &self,
+            _: &CanonicalRegistryId,
+            leaf_index: u64,
+        ) -> Result<MerkleProof, ApiError> {
+            crate::zone::read_proof_reply(
                 self.proof
                     .as_ref()
                     .ok_or_else(|| unanswered("merkle_proof"))?,
+                leaf_index,
             )
         }
 
-        fn valid_roots(&self, _: &CanonicalRegistryId) -> Result<RootSet, ApiError> {
-            RootSet::from_provider_json(
-                self.roots
-                    .as_ref()
-                    .ok_or_else(|| unanswered("valid_roots"))?,
-            )
+        fn roots(&self, _: &CanonicalRegistryId) -> Result<Vec<ZoneRoot>, ApiError> {
+            crate::zone::read_roots_reply(self.roots.as_ref().ok_or_else(|| unanswered("roots"))?)
         }
     }
 
@@ -872,7 +887,7 @@ mod tests {
             )
             .unwrap(),
             DiscoverReply::Listed {
-                candidates: 1,
+                candidates: vec![serde_json::json!({ "peerId": "a", "addrs": ["/m"] })],
                 joined: true,
                 peers: 3
             }
@@ -970,14 +985,19 @@ mod tests {
 
     #[test]
     fn stubbed_transport_degrades_to_provider_failure() {
+        let _serial = lock(&crate::test_support::TEST_GLOBAL_LOCK);
         let registry = registry_id::parse(&format!("logos:local:{}", "ab".repeat(32))).unwrap();
         let backend = backend_for("logos").unwrap();
         assert!(backend
             .registry
             .get_membership(&registry, &"11".repeat(32))
             .is_err());
-        assert!(backend.tree.merkle_proof(&registry, 0).is_err());
-        assert!(backend.tree.valid_roots(&registry).is_err());
+        for e in [
+            backend.tree.merkle_proof(&registry, 0).err().unwrap(),
+            backend.tree.roots(&registry).unwrap_err(),
+        ] {
+            assert_eq!(e.kind, ErrorKind::ProviderFailure, "{}", e.message);
+        }
         assert!(backend.payer.fee_state().is_err());
         let fired = Arc::new(Mutex::new(false));
         let seen = Arc::clone(&fired);
@@ -1093,8 +1113,8 @@ mod tests {
         let backend = backend_for("logos").unwrap();
         assert_eq!(
             backend
-                .tree
-                .valid_roots(&registry)
+                .registry
+                .get_membership(&registry, &"11".repeat(32))
                 .err()
                 .expect("refused")
                 .kind,

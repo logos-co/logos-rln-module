@@ -9,7 +9,9 @@
 ; from a locally maintained valid-root window (no registry access on the
 ; hot path). Every call is scoped by (registry_id, rln_identifier); the
 ; lez-rln provider ("logos" namespace) is a wire client of the lez module
-; rln_lez_module, and delegated registration drives membership_allocation_client_module.
+; rln_lez_module for registration, membership state and funding; its roots
+; and Merkle paths come from the registry's RLN zone, asked through
+; membership_allocation_client_module, which also drives delegated registration.
 ;
 ; Reply conventions (this module only — the lez module keeps its ""-on-error).
 ; Two dialects, split by declared return type:
@@ -40,8 +42,43 @@
 ; spelling (the CLI coerces digit-leading strings to numbers).
 ; Events are a third channel, pushed over the lp event stream rather than
 ; returned from a call — see the events section below.
+;
+; 0.21.0 (RLN 0.5): roots and Merkle paths come from the registry's RLN zone
+; instead of the LEZ Merkle tree program, at circuit depth 20.
+; - The `logos` namespace's tree source asks an RLN zone service
+;   (/logos/rln/zone-query/1.0.0) through membership_allocation_client_module
+;   >= 0.4.0 (zone_roots, zone_merkle_proof), over that module's own libp2p
+;   node and with the bootstrap peers allocation requests carry. rln_lez_module
+;   >= 7.0.0 (no get_valid_roots, no get_merkle_proofs; get_membership's
+;   leaf_index is the membership's own) is asked for registration, membership
+;   state and funding only.
+; - The valid-root window is the zone's newest 5 valid roots, cut after the
+;   newest root whose batch removed a leaf (that root stays valid, older ones
+;   are not). It is refreshed every 10 s; a root a validator does not hold
+;   triggers at most one refresh per 2 s; a window older than 60 s, a zone
+;   that answers not_ready or one with no valid root leaves it cold
+;   (not_ready).
+; - A Merkle path is used or cached only when it has 20 levels, its bits spell
+;   the leaf index, its leaf equals the membership's own poseidon(id_commitment,
+;   rate_limit), it hashes (zerokit Poseidon) to its root, and that root is in
+;   the window (after one refresh). The zone and the allocation client check
+;   shape only.
+; - The circuit is zerokit's built-in depth-20 single message-id circuit. The
+;   vendored depth-10 graph and zkey and the depth bridge (path padding, root
+;   lifting) are gone. A proof from a 0.20.x node does not verify here and one
+;   from here does not verify there; RLN 0.5 runs on new registries, so the two
+;   populations do not meet.
+; - A membership the registry reports registered stays "pending" until the zone
+;   serves a checked path for its leaf (leaf index from the registry's
+;   get_membership, or the allocation grant). generate_proof answers not_ready
+;   while the scope's only membership is pending (no_usable_membership before).
+; - start(): a registries entry takes "zone":{"peer_id","multiaddrs":[…]}, a
+;   zone service asked before those service discovery finds.
+; - get_merkle_proof answers the zone's checked path (depth 20) with the window
+;   holding its root as valid_roots; get_valid_roots answers the window of one
+;   fresh zone query.
 module rln_module {
-  version "0.20.0"
+  version "0.21.0"
   description "RLN Membership Management Module"
   category "blockchain"
   depends [rln_lez_module, membership_allocation_client_module]
@@ -128,7 +165,10 @@ module rln_module {
 
   ; Open (create-if-absent) the keystore at the instance persistence path
   ; and hold the session password in memory (needed to seal credentials on
-  ; register and unseal them on generate_proof). {"membership_count":N,
+  ; register and unseal them on generate_proof). First unlock on an
+  ; unprovisioned directory provisions the header (trust-on-first-use);
+  ; subsequent unlocks always verify against the stored constant-time
+  ; verifier, even with 0 credentials. {"membership_count":N,
   ; "unlocked":true}; bad_password when the password fails the keystore's
   ; constant-time verifier. Reads (get_memberships, get_membership_state)
   ; work without unlocking — the identity and counter metadata is
@@ -197,6 +237,21 @@ module rln_module {
   ; again for the same scope.
   method register_membership(registry_id: tstr, rln_identifier_hex: tstr, options_json: tstr) -> tstr
 
+  ; prepare_membership(registry, rln_identifier): creates and persists a held
+  ; RLN identity for (registry, scope) in state "prepared" with NO confirmation
+  ; deadline, returning its public Membership view (including the stable
+  ; credential.identity_commitment safe to share for external/gifted
+  ; registration). Pass "" for rln_identifier_hex to prepare the registry-wide
+  ; identity that start()/ensure_membership reuses, or a 32-byte hex
+  ; rln_identifier for an application-scoped identity. Idempotent per
+  ; (registry, scope): returns an existing live (pending|active|grace_period),
+  ; prepared, or reusable never-active failed record for that scope instead of
+  ; minting a second identity. Prepared records are watched automatically by
+  ; the poller and live-read by get_membership_state so an external/gifted
+  ; registration transitions prepared -> active, and are reused by ensure and
+  ; register_membership across delegated retries and funded fallback.
+  method prepare_membership(registry_id: tstr, rln_identifier_hex: tstr) -> tstr
+
   ; ensure_membership(registry): start()'s automatic provisioning for ONE
   ; registry, reachable from a ui_qml app. start() answers over the result
   ; channel (nulls through the QML bridge) and every scope-taking method
@@ -223,15 +278,20 @@ module rln_module {
   ; The provisioning object, on get_membership_state and here: {"step":
   ; "delegating"|"waiting_for_wallet"|"awaiting_funding"|"registering"|
   ; "done"|"refused", "detail":<human sentence, omitted when empty>,
+  ; "fallback_code"?: "not_found"|"unavailable"|"timeout"|"credential_used"|
+  ; "refused" (since 0.20.1, machine-readable reason alongside
+  ; fallback_reason),
   ; "fallback_reason"?:<why the registry's allocator did not deliver, on
   ; every step of the funded fallback that follows it>} and, on
   ; awaiting_funding only, the numbers behind the sentence as decimal
-  ; strings: "payer" (hex64 account to fund), "required" (price + fee
-  ; reserve), "price", "fee_reserve", and "balance" once the first balance
-  ; read happened. A UI renders "send <required> to <payer>" — or hands the
-  ; pair to a wallet app — from the fields, never from the sentence. The
-  ; registry's allocator (start()'s "allocator", or since 0.17.0 the default
-  ; for a registry no start() named) is asked first here too.
+  ; strings: "payer" (hex64 account to fund), "payer_public_key"? (since
+  ; 0.20.1, hex66 initial key from wallet_status when present), "required"
+  ; (price + fee reserve), "price", "fee_reserve", and "balance" once the
+  ; first balance read happened. A UI renders "send <required> to <payer>"
+  ; — or hands the pair to a wallet app — from the fields, never from the
+  ; sentence. The registry's allocator (start()'s "allocator", or since
+  ; 0.17.0 the default for a registry no start() named) is asked first here
+  ; too.
   method ensure_membership(registry_id: tstr, options_json: tstr) -> tstr
 
   ; Spec get_membership_state(scope). Resolves the record answering the
@@ -241,12 +301,14 @@ module rln_module {
   ; (no rln_identifier, as start() provisions them), then any usable
   ; membership on the registry (a lone membership backs every application).
   ; The live registry read overlaid on that record: an in-window unconfirmed
-  ; submission reports "pending" (not "unknown"), a vanished previously-active
+  ; submission reports "pending" (not "unknown"), and since 0.21.0 so does a
+  ; registered one until the RLN zone serves a checked path for its leaf; a
+  ; vanished previously-active
   ; membership reports "erased". No record → "unknown"; more than one live
   ; record at the winning rank → ambiguous_selection. While a provisioning
   ; pass works the registry, a scope whose answer would be a terminal record
   ; (an allocator's refusal the funded fallback follows) reads "unknown"
-  ; with the pass's provisioning object instead. {"registry_id":…,"state":"pending"|"failed"|
+  ; with the pass's provisioning object instead. {"registry_id":…,"state":"prepared"|"pending"|"failed"|
   ; "active"|"grace_period"|"expired"|"erased_awaits_withdrawal"|"slashed"|
   ; "erased"|"unknown"} plus membership_hash / leaf_index / rate_limit when
   ; known, and on "failed"/"erased" the record's "failed_reason" and
@@ -274,16 +336,20 @@ module rln_module {
   ; generation happens INSIDE generate_proof, so no unlock is required.
   method select_membership(registry_id: tstr, rln_identifier_hex: tstr, selector_json: tstr) -> tstr
 
-  ; Provider passthrough. One proof object from a single tree snapshot,
-  ; augmented with the SAME snapshot's valid_roots (never fetch the two
-  ; separately — roots rotate in seconds on an active tree):
-  ; {"depth":N,"leaf":…,"leaf_index":N,"path_elements":[…],
-  ;  "path_indices":[…],"root":…,"valid_roots":[…]}.
+  ; The registry's Merkle path of one leaf, from its RLN zone (logos), checked
+  ; for depth, leaf bits and the hash to its root (not for whose leaf it is:
+  ; any leaf may be asked), with the valid-root window holding that root:
+  ; {"depth":20,"leaf":…,"leaf_index":N,"path_elements":[…],
+  ;  "path_indices":[…],"root":…,"valid_roots":[…]}. leaf is the zone's
+  ; rate_commitment; 32-byte values are lowercase LE hex. not_ready while the
+  ; zone holds the leaf in no valid root or its root is outside the window.
   method get_merkle_proof(registry_id: tstr, leaf_index: int) -> tstr
 
-  ; Provider passthrough. {"valid_roots":["<hex64>",…]} — wrapped in an
-  ; object so the same shape can become the pass-2 subscription event
-  ; payload (which must carry registry_id).
+  ; The registry's valid-root window from one fresh zone query (the newest 5
+  ; valid roots cut after the newest removal), newest first, also installed
+  ; as the window validate_proof serves from: {"valid_roots":["<hex64>",…]}
+  ; — wrapped in an object so the same shape can become the pass-2
+  ; subscription event payload (which must carry registry_id).
   method get_valid_roots(registry_id: tstr) -> tstr
 
   ; Spec generate_proof(scope, signal, timestamp). Scope = (registry_id,
@@ -304,7 +370,12 @@ module rln_module {
   ; "membership_hash", and "proof_canonical" (the full 289-byte zerokit
   ; serialization as hex — a consumer that carries ONE opaque blob on its
   ; own message wire ships these bytes and validates with {"proof":<that
-  ; hex>} alone). Errors: no_usable_membership,
+  ; hex>} alone). The Merkle path is the RLN zone's, used only after the
+  ; checks in the 0.21.0 note above (20 levels, bits, the membership's own
+  ; leaf, the hash to the root, the root in the window). Errors: not_ready
+  ; (since 0.21.0: the scope's membership is pending — unconfirmed, or the zone
+  ; serves no path for its leaf yet — or the zone's root is outside the
+  ; window), no_usable_membership,
   ; ambiguous_selection (multiple; select first), locked, budget_exhausted
   ; (epoch rate limit spent), invalid_argument (bad signal/timestamp, or a
   ; timestamp whose epoch is outside now ± max_epoch_gap), permanent (the
@@ -346,7 +417,8 @@ module rln_module {
   ; shares. The verdict comes from an
   ; in-module nullifier log (per epoch, retained max_epoch_gap epochs,
   ; in-memory) — double-signal detection is the Module's job, not the
-  ; consumer's. not_ready while the root window is cold/stale; invalid_argument
+  ; consumer's. not_ready while the root window is cold/stale (no zone answer
+  ; for 60 s, or the zone answered not_ready); invalid_argument
   ; on malformed input (a non-integer timestamp included). A WARM window
   ; that misses the proof's root still answers "invalid" (this path never
   ; reads the registry) but asks the background refresher for one
@@ -405,6 +477,20 @@ module rln_module {
   ; be tested before committing to it).
   method get_epoch_quota(registry_id: tstr, rln_identifier_hex: tstr, timestamp: tstr) -> result
 
+  ; Release an unused message_id reserved by generate_proof /
+  ; generate_proof_prehashed (for example, a cancelled send, failed first
+  ; dial, or discarded precomputed cover packet) so the next proof in the
+  ; same epoch can reuse it. Only the current epoch is accepted; the id must
+  ; have been allocated for this scope/epoch and not already released.
+  ; Reclaimed ids live in memory only, so a crash or restart still keeps the
+  ; persisted high-water mark and never reissues a previously handed-out id.
+  ; Reply: {"released":true,"epoch_index":N,"message_id":N,
+  ; "membership_hash":str,"remaining":N}. Errors: not_ready (before start),
+  ; invalid_argument (wrong/stale epoch, negative args, unallocated id, or
+  ; already released), unknown_membership, ambiguous_selection, permanent
+  ; (below prune_floor or epoch_size_sec mismatch).
+  method release_message_id(registry_id: tstr, rln_identifier_hex: tstr, epoch: int, message_id: int) -> result
+
   ; Registry parameters read (spec's optional extension): the
   ; registry-declared parameters that bound registration, plus the module's
   ; configured epoch window — {"epoch_size_sec","max_epoch_gap","max_rate_limit",
@@ -458,9 +544,9 @@ module rln_module {
   ; ("existing") OMITS the field entirely: the live secret is not
   ; re-released on every call. Errors: keychain_unavailable (no stored
   ; secret while the keystore is already PROVISIONED — a USER-owned store,
-  ; whether or not it holds credentials yet; it never invents a secret
-  ; over one, and unlocking an empty provisioned store would rekey the
-  ; user's password away; or the secret FILE is present but unreadable,
+  ; whether or not it holds credentials yet; it is already bound to the
+  ; user's verifier and auto-unlock never invents a secret over one; or the
+  ; secret FILE is present but unreadable,
   ; which blocks self-provisioning rather than overwriting it, the reason
   ; named in the message; or auto-unlock is disabled by the env var),
   ; bad_password (stored secret fails the keystore verifier — manual-era
@@ -496,9 +582,16 @@ module rln_module {
   ; "registries"?:[…] (root windows are warmed immediately). A registries
   ; entry is either a "<caip10>" string or an object
   ; {"registry_id":"<caip10>","epoch_size_sec"?:N,"max_epoch_gap"?:N,
-  ; "rate_limit"?:N,"allocator"?:{…}|null} (spec: epoch size and gap are
-  ; per-registry configuration; the rate-limiting methods resolve them per
-  ; registry).
+  ; "rate_limit"?:N,"allocator"?:{…}|null,"zone"?:{…}|null} (spec: epoch size
+  ; and gap are per-registry configuration; the rate-limiting methods resolve
+  ; them per registry).
+  ; Since 0.21.0 a logos registry's roots and Merkle paths come from its RLN
+  ; zone: membership_allocation_client_module's zone_roots and
+  ; zone_merkle_proof, sent the registry's config account, the bootstrap peers
+  ; its allocation requests carry (below) and, when the entry names one,
+  ; "zone":{"peer_id":"<PeerId>","multiaddrs":["<ma>",…]} — a zone service
+  ; asked first, before those advertising the registry through service
+  ; discovery. A malformed zone block fails start() invalid_argument.
   ; Since 0.14.4 "allocator" names the membership allocator (RLN Membership
   ; Allocation Protocol, membership_allocation_client_module on this node)
   ; provisioning asks FIRST: {"discover"?:bool (default true),
@@ -596,7 +689,9 @@ module rln_module {
   ; spec's optional "membership state subscriptions" extension): emitted when
   ; a membership's registry-observed state CHANGES (pending->active,
   ; pending->failed, active->grace_period/expired, observed->erased) — never
-  ; for a mere re-observation of the same state. rln_identifier is the
+  ; for a mere re-observation of the same state. Since 0.21.0 pending->active
+  ; fires once the RLN zone serves a checked path for the leaf, the path
+  ; already cached. rln_identifier is the
   ; registering scope's (empty for a registry-wide record); consumers
   ; filter on (registry_id, membership_hash). previous is the state the
   ; record held before the transition.

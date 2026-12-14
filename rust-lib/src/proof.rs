@@ -4,10 +4,10 @@ use std::sync::{Arc, LazyLock, Mutex};
 
 use rand_chacha::ChaCha20Rng;
 use rln::prelude::{
-    compute_id_secret, graph_from_raw, hash_to_field_le, zkey_from_raw, ArkGroth16Backend,
-    CanonicalDeserialize, CanonicalSerialize, Fr, Hasher, IdentityKeys, PartialProof, PoseidonHash,
-    Proof, RLNBuilder, RLNMerkleProof, RLNPartialWitnessInput, RLNProof, RLNProofValues,
-    RLNWitnessInput, SecretFr, Stateless, VerifyProofError, RLN,
+    compute_id_secret, hash_to_field_le, ArkGroth16Backend, CanonicalDeserialize,
+    CanonicalSerialize, Fr, Hasher, IdentityKeys, PartialProof, PoseidonHash, Proof, RLNBuilder,
+    RLNMerkleProof, RLNPartialWitnessInput, RLNProof, RLNProofValues, RLNWitnessInput, SecretFr,
+    Stateless, VerifyProofError, DEFAULT_TREE_DEPTH, RLN,
 };
 use sha2::{Digest, Sha256};
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
@@ -15,10 +15,11 @@ use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 use crate::registry_id::{bytes_to_hex, hex_decode_into, hex_to_bytes32, hex_to_vec};
 use crate::util::lock;
 
-pub(crate) const RLN_TREE_DEPTH: usize = 10;
+/// The depth of the RLN zone's tree and of zerokit's built-in single
+/// message-id circuit (`resources/tree_depth_20` in the `rln` crate).
+pub(crate) const RLN_TREE_DEPTH: usize = 20;
 
-const DEPTH_10_GRAPH: &[u8] = include_bytes!("../resources/tree_depth_10/graph.bin");
-const DEPTH_10_ZKEY: &[u8] = include_bytes!("../resources/tree_depth_10/rln_final.arkzkey");
+const _: () = assert!(RLN_TREE_DEPTH == DEFAULT_TREE_DEPTH);
 
 #[derive(Debug)]
 pub(crate) enum ProofError {
@@ -189,18 +190,9 @@ impl RateLimitProof {
     }
 }
 
+/// zerokit's built-in single message-id graph and zkey, depth `RLN_TREE_DEPTH`.
 static RLN_STATELESS: LazyLock<RLN<Stateless, ArkGroth16Backend<PoseidonHash>>> =
-    LazyLock::new(|| {
-        RLNBuilder::stateless()
-            .graph(
-                graph_from_raw(DEPTH_10_GRAPH, Some(RLN_TREE_DEPTH), None)
-                    .expect("invariant: the vendored depth-10 graph loads at the circuit depth"),
-            )
-            .zkey(
-                zkey_from_raw(DEPTH_10_ZKEY).expect("invariant: the vendored depth-10 zkey loads"),
-            )
-            .build()
-    });
+    LazyLock::new(|| RLNBuilder::stateless().build());
 
 /// One partial proof per membership, over the part of the witness that stays
 /// fixed between messages: identity secret, rate limit and Merkle path.
@@ -629,51 +621,52 @@ fn write_secret_bytes32(secret: &SecretFr, out: &mut [u8; 32]) {
         .expect("invariant: SecretFr's canonical LE form is exactly 32 bytes");
 }
 
-pub(crate) mod depth_bridge {
-    use super::{
-        CanonicalDeserialize, CanonicalSerialize, Fr, Hasher, PoseidonHash, RLN_TREE_DEPTH,
-    };
-    use crate::registry_id::{bytes_to_hex, hex_to_bytes32};
-    use std::sync::LazyLock;
+fn bytes_to_fr(bytes: &[u8; 32], label: &str) -> Result<Fr, ProofError> {
+    Fr::deserialize_compressed(&bytes[..])
+        .map_err(|e| ProofError::BadInput(format!("{label}: not a field element: {e}")))
+}
 
-    static ZERO_LADDER: LazyLock<Vec<Fr>> = LazyLock::new(|| {
-        let mut ladder = vec![Fr::from(0u64)];
-        for height in 1..=RLN_TREE_DEPTH {
-            let below = ladder[height - 1];
-            ladder.push(Hasher::<PoseidonHash>::hash_pair(below, below));
-        }
-        ladder
-    });
+/// A membership's leaf in the RLN zone's tree, `poseidon(id_commitment,
+/// rate_limit)`, the value the circuit derives from the identity secret and
+/// the rate limit. `id_commitment_hex` is 32-byte LE hex of a canonical field
+/// element.
+pub(crate) fn rate_commitment(
+    id_commitment_hex: &str,
+    rate_limit: u64,
+) -> Result<[u8; 32], ProofError> {
+    let id = hex_to_fr(id_commitment_hex, "id_commitment")?;
+    Ok(fr_to_bytes32(&Hasher::<PoseidonHash>::hash_pair(
+        id,
+        Fr::from(rate_limit),
+    )))
+}
 
-    fn fr_to_hex(value: &Fr) -> String {
-        let mut bytes = [0u8; 32];
-        value
-            .serialize_compressed(&mut bytes[..])
-            .expect("invariant: a field element serializes into 32 bytes");
-        bytes_to_hex(&bytes)
+/// The root `path` hashes to from `leaf`, leaf level first: at level i the
+/// node is `poseidon(node, sibling)` when `bits[i]` is 0 and `poseidon(sibling,
+/// node)` when it is 1, as the circuit and the zone fold it. Every value is a
+/// canonical LE field element; a non-canonical one is refused, never reduced.
+pub(crate) fn merkle_root(
+    leaf: &[u8; 32],
+    path: &[[u8; 32]],
+    bits: &[u8],
+) -> Result<[u8; 32], ProofError> {
+    if path.len() != bits.len() {
+        return Err(ProofError::BadInput(format!(
+            "merkle path length mismatch: {} elements vs {} bits",
+            path.len(),
+            bits.len()
+        )));
     }
-
-    fn fr_from_hex(hex: &str) -> Option<Fr> {
-        let bytes = hex_to_bytes32(hex)?;
-        Fr::deserialize_compressed(&bytes[..]).ok()
-    }
-
-    pub(crate) fn pad_path(elements: &mut Vec<String>, indices: &mut Vec<u8>, depth: usize) {
-        for height in depth..RLN_TREE_DEPTH {
-            elements.push(fr_to_hex(&ZERO_LADDER[height]));
-            indices.push(0);
-        }
-    }
-
-    pub(crate) fn fold_root(root_hex: &str, depth: usize) -> String {
-        let Some(mut root) = fr_from_hex(root_hex) else {
-            return root_hex.to_string();
+    let mut node = bytes_to_fr(leaf, "leaf")?;
+    for (sibling, &bit) in path.iter().zip(bits) {
+        let sibling = bytes_to_fr(sibling, "path_element")?;
+        node = match bit {
+            0 => Hasher::<PoseidonHash>::hash_pair(node, sibling),
+            1 => Hasher::<PoseidonHash>::hash_pair(sibling, node),
+            _ => return Err(ProofError::BadInput("path bit other than 0 or 1".into())),
         };
-        for height in depth..RLN_TREE_DEPTH {
-            root = Hasher::<PoseidonHash>::hash_pair(root, ZERO_LADDER[height]);
-        }
-        fr_to_hex(&root)
     }
+    Ok(fr_to_bytes32(&node))
 }
 
 fn hex_to_fr(hex: &str, label: &str) -> Result<Fr, ProofError> {
@@ -817,6 +810,21 @@ pub(crate) fn generate_for_test(
     generate(&material, signal_to_x(signal), epoch, rln_identifier).expect("test proof")
 }
 
+/// A deterministic identity: (id_commitment hex, identity secret hex).
+#[cfg(test)]
+pub(crate) fn identity_for_test(seed: &[u8]) -> (String, String) {
+    let keys = IdentityKeys::generate_seeded::<PoseidonHash, ChaCha20Rng>(seed);
+    (
+        bytes_to_hex(&fr_to_bytes32(&keys.id_commitment())),
+        bytes_to_hex(&secret_to_bytes32(&keys.identity_secret())),
+    )
+}
+
+#[cfg(test)]
+pub(crate) fn poseidon_pair_for_test(a: u64, b: u64) -> [u8; 32] {
+    fr_to_bytes32(&Hasher::<PoseidonHash>::hash_pair(Fr::from(a), Fr::from(b)))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -843,71 +851,108 @@ mod tests {
         }
     }
 
+    /// The circuit derives the leaf from the identity secret and the rate
+    /// limit and folds it through the path; `rate_commitment` and
+    /// `merkle_root` must land on the same root, or a checked zone path
+    /// would never prove.
     #[test]
-    fn padding_and_folding_agree() {
-        use crate::registry_id::bytes_to_hex;
-
-        const REGISTRY_DEPTH: usize = 9;
-
-        let leaf = Hasher::<PoseidonHash>::hash_pair(Fr::from(11u64), Fr::from(22u64));
-        let mut elements: Vec<String> = (0..REGISTRY_DEPTH)
-            .map(|i| {
-                let mut buf = [0u8; 32];
-                Fr::from(i as u64 + 7)
-                    .serialize_compressed(&mut buf[..])
-                    .expect("32 bytes");
-                bytes_to_hex(&buf)
-            })
-            .collect();
-        let mut indices = vec![0u8; REGISTRY_DEPTH];
-
-        let fold_through = |leaf: Fr, elements: &[String], indices: &[u8]| -> Fr {
-            let mut node = leaf;
-            for (hex, &is_right) in elements.iter().zip(indices) {
-                let sibling = hex_to_fr(hex, "sibling").expect("test sibling");
-                node = if is_right == 0 {
-                    Hasher::<PoseidonHash>::hash_pair(node, sibling)
-                } else {
-                    Hasher::<PoseidonHash>::hash_pair(sibling, node)
-                };
-            }
-            node
+    fn the_circuit_proves_at_the_root_a_test_tree_folds_to() {
+        let (commitment, secret) = identity_for_test(&[61u8; 32]);
+        let leaf = rate_commitment(&commitment, 100).expect("leaf");
+        let tree = crate::test_support::TestTree::new(&[
+            (4, crate::test_support::TestTree::leaf(1, 20)),
+            (5, leaf),
+            (1 << 19, crate::test_support::TestTree::leaf(2, 600)),
+        ]);
+        let (path, bits) = tree.path(5);
+        assert_eq!(merkle_root(&leaf, &path, &bits).unwrap(), tree.root());
+        let material = WitnessMaterial {
+            membership_hash: "circuit-tree-root".into(),
+            identity_secret_hash_hex: secret,
+            rate_limit: 100,
+            message_id: 3,
+            path_elements_hex: path.iter().map(|e| bytes_to_hex(e)).collect(),
+            path_indices: bits,
+            path_version: 0,
+            eviction_mark: 0,
         };
-
-        let registry_root = fold_through(leaf, &elements, &indices);
-        let mut root_bytes = [0u8; 32];
-        registry_root
-            .serialize_compressed(&mut root_bytes[..])
-            .expect("32 bytes");
-
-        let lifted = depth_bridge::fold_root(&bytes_to_hex(&root_bytes), REGISTRY_DEPTH);
-        depth_bridge::pad_path(&mut elements, &mut indices, REGISTRY_DEPTH);
-        assert_eq!(elements.len(), RLN_TREE_DEPTH);
-        assert_eq!(indices.len(), RLN_TREE_DEPTH);
-
-        let through_padded = fold_through(leaf, &elements, &indices);
-        let mut padded_bytes = [0u8; 32];
-        through_padded
-            .serialize_compressed(&mut padded_bytes[..])
-            .expect("32 bytes");
-
-        assert_eq!(
-            lifted,
-            bytes_to_hex(&padded_bytes),
-            "a lifted root must equal the root the padded path folds to"
-        );
+        let rln_id = [9u8; 32];
+        let p = generate(&material, signal_to_x(b"tree"), 77, &rln_id).expect("generate");
+        assert_eq!(p.root(), tree.root(), "the circuit's root is the tree's");
+        assert!(verify(&p, signal_to_x(b"tree"), &[tree.root()]).expect("verify"));
+        let empty_root = crate::test_support::TestTree::new(&[]).root();
+        assert!(!verify(&p, signal_to_x(b"tree"), &[empty_root]).expect("verify"));
     }
 
     #[test]
-    fn padding_a_full_depth_path_changes_nothing() {
-        let (mut elements, mut indices) = zero_path();
-        let before = elements.clone();
-        depth_bridge::pad_path(&mut elements, &mut indices, RLN_TREE_DEPTH);
-        assert_eq!(elements, before);
-        assert_eq!(elements.len(), RLN_TREE_DEPTH);
+    fn rate_commitment_and_merkle_root_refuse_non_canonical_input() {
+        assert!(matches!(
+            rate_commitment(&"ff".repeat(32), 100),
+            Err(ProofError::BadInput(_))
+        ));
+        assert!(matches!(
+            rate_commitment("abcd", 100),
+            Err(ProofError::BadInput(_))
+        ));
+        let zero = [0u8; 32];
+        assert!(merkle_root(&[0xff; 32], &[zero], &[0]).is_err());
+        assert!(merkle_root(&zero, &[[0xff; 32]], &[0]).is_err());
+        assert!(merkle_root(&zero, &[zero], &[2]).is_err());
+        assert!(merkle_root(&zero, &[zero], &[]).is_err());
+        assert_eq!(
+            merkle_root(&zero, &[zero], &[0]).unwrap(),
+            poseidon_pair_for_test(0, 0)
+        );
+    }
 
-        let root = "00".repeat(32);
-        assert_eq!(depth_bridge::fold_root(&root, RLN_TREE_DEPTH), root);
+    /// Depth-20 proving time. `cargo test --release proving_time_at_depth_20
+    /// -- --ignored --nocapture`; a debug build is several times slower.
+    #[test]
+    #[ignore = "a measurement, run in release"]
+    fn proving_time_at_depth_20() {
+        let rln_id = [9u8; 32];
+        let started = std::time::Instant::now();
+        LazyLock::force(&RLN_STATELESS);
+        eprintln!("load graph + zkey: {:?}", started.elapsed());
+        let mut fulls = Vec::new();
+        let mut finishes = Vec::new();
+        for round in 0..5u8 {
+            let m = material_from_seed(&[90 + round; 32], 100, 0);
+            let witness = build_witness(&m, signal_to_x(b"t"), external_nullifier(1, &rln_id))
+                .expect("witness");
+            let t = std::time::Instant::now();
+            let (proof, values) = RLN_STATELESS.generate_proof(&witness).expect("full proof");
+            fulls.push(t.elapsed());
+            assert!(RLN_STATELESS
+                .verify_with_roots(&proof, &values, &signal_to_x(b"t"), &[])
+                .expect("verify"));
+            let t = std::time::Instant::now();
+            let partial = RLN_STATELESS
+                .generate_partial_proof(&RLNPartialWitnessInput::from(&witness))
+                .expect("partial");
+            let partial_time = t.elapsed();
+            let t = std::time::Instant::now();
+            RLN_STATELESS
+                .finish_proof(&partial, &witness)
+                .expect("finish");
+            finishes.push((partial_time, t.elapsed()));
+        }
+        let t = std::time::Instant::now();
+        let p = generate(
+            &material_from_seed(&[99; 32], 100, 0),
+            signal_to_x(b"v"),
+            1,
+            &rln_id,
+        )
+        .expect("generate");
+        let verify_proof = std::time::Instant::now();
+        assert!(verify(&p, signal_to_x(b"v"), &[p.root()]).expect("verify"));
+        eprintln!(
+            "depth {RLN_TREE_DEPTH}: full proofs {fulls:?}; (partial, finish) {finishes:?}; \
+             generate on a cold slot {:?}; verify {:?}",
+            verify_proof - t,
+            verify_proof.elapsed()
+        );
     }
 
     #[test]
@@ -964,7 +1009,19 @@ mod tests {
             .to_json();
         assert_eq!(
             j["root"].as_str().unwrap(),
-            "16f5e233ad4c8ee7d66d1b0909f942e3384eb12721296690d340cc77ff41aa1b"
+            "e6b1124d580df28efdb5a009ee7eb485cc33625df6b98fc058054217160d8a07",
+            "the depth-20 root of the leaf poseidon(id_commitment, 100) over an all-zero path"
+        );
+        let leaf = rate_commitment(
+            "08772427f3a88a9787e8f899c13dc10c2b0a226d7500c99edba0f993ba770729",
+            100,
+        )
+        .unwrap();
+        assert_eq!(
+            bytes_to_hex(
+                &merkle_root(&leaf, &[[0u8; 32]; RLN_TREE_DEPTH], &[0u8; RLN_TREE_DEPTH]).unwrap()
+            ),
+            j["root"].as_str().unwrap()
         );
         assert_eq!(
             j["nullifier"].as_str().unwrap(),

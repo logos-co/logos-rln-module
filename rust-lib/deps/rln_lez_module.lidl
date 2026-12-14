@@ -5,18 +5,23 @@
 ; tools/check-dep-lidl.sh compares them, given a checkout of that repo. Wired
 ; via metadata.json dependency_overrides; logos-lidl-gen turns it into the
 ; typed RlnLezModuleClient provider.rs calls.
+; Since 7.0.0 the registry keeps no Merkle tree: get_merkle_proofs and
+; get_valid_roots are gone, and rln_module reads roots and paths from the RLN
+; zone through membership_allocation_client_module (zone.rs).
 module rln_lez_module {
-  version "6.3.0"
+  version "7.0.0"
 
   ; All replies are compact JSON strings; "" is the error value.
 
   ; Idempotent on-chain registration; {"leaf_index":N,"pending":true,
-  ; "rate_limit":N,"tx_result":s} (leaf_index is a pre-submit ESTIMATE;
+  ; "rate_limit":N,"tx_result":s} (leaf_index is the config's next_index read
+  ; before sending, an ESTIMATE: a registration included first takes it;
   ; tx_result is the send result as JSON text {"error","success","tx_hash"})
-  ; or {"already_registered":true,"leaf_index":N}. A registration the program
+  ; or {"already_registered":true,"leaf_index":N} (the membership's own).
+  ; A registration the program
   ; would refuse is not submitted: {"error":"<kind>: <reason>"} with kind
-  ; invalid_commitment, invalid_rate_limit, registry_full, tree_full,
-  ; insufficient_balance or treasury_missing; a send the wallet could not make
+  ; invalid_commitment, invalid_rate_limit, registry_full, tree_full (all 2^20
+  ; leaf indices assigned), insufficient_balance or treasury_missing; a send the wallet could not make
   ; is {"error":"send_failed: <why>"}, nothing submitted. "" is a config or
   ; chain read that failed. A reverted or never-included registration is
   ; re-sent by the module; this consumer watches get_membership.
@@ -33,7 +38,8 @@ module rln_lez_module {
   ; "grace_period_start_timestamp":N,"leaf_index":N,"rate_limit":N,
   ; "registered":true,"state":"active"|"grace_period"|"expired"}.
   ; clock_timestamp and grace_period_start_timestamp are MILLISECONDS;
-  ; grace_period_duration is SECONDS.
+  ; grace_period_duration is SECONDS. leaf_index is the membership's own
+  ; (read from its state since 7.0.0): the leaf the RLN zone's tree holds it at.
   method get_membership(config_account_id: tstr, id_commitment_hex: tstr) -> tstr
 
   ; {"active_duration":N,"current_total_rate_limit":N,
@@ -42,20 +48,6 @@ module rln_lez_module {
   ; price_per_unit is denominated in NATIVE balance since v4.0.0;
   ; active_duration and grace_period_duration are SECONDS.
   method get_registry_bounds(config_account_id: tstr) -> tstr
-
-  ; JSON array of proof objects (each with valid_roots from the same tree
-  ; snapshot); "[]" for an empty index list.
-  method get_merkle_proofs(config_account_id: tstr, leaf_indices_json: tstr) -> tstr
-
-  ; {"depth":N,"valid_roots":[…]} — the tree depth and its 32-byte
-  ; lowercase-hex roots (current + non-zero history).
-  ;
-  ; The consumer LIFTS these to the prover circuit depth before they reach the
-  ; valid-root window, which is why the depth has to travel with them: a proof
-  ; carries a lifted root, so an unlifted window matches nothing and a node
-  ; rejects proofs it generated itself. v3.0.0 and earlier answered a bare
-  ; array. See provider::lift_roots_reply.
-  method get_valid_roots(rln_account_id_hex: tstr) -> tstr
 
   ; Whether that module's own wallet is open and usable, and which account it
   ; pays with (`payer`, hex64; since 6.0.0 also `payer_public_key`, hex64 — ""

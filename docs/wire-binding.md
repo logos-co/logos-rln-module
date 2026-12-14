@@ -77,10 +77,10 @@ switch on `class`, log `kind`.
 
 | Spec function | Method (args) | Dialect | Success reply (the `value` for result methods) |
 |---|---|---|---|
-| `start(config)` | `start(config_json)` | result | `{"started":true,"epoch_size_sec":N,"max_epoch_gap":N,"registries":[…]}` + `"overrides":{registry:{"epoch_size_sec","max_epoch_gap"}}`, the per-registry table in force, once any call named a registry. config: `{"epoch_size_sec":N (required default), "max_epoch_gap"?:N, "rate_limit"?:N, "provision"?:bool, "allocator"?:{…}\|null, "registries"?:[caip10 \| {"registry_id","epoch_size_sec"?,"max_epoch_gap"?,"rate_limit"?,"allocator"?:{…}\|null}]}` — spec: epoch size and max gap are per-REGISTRY configuration; a call sets the registries it names and leaves the others in force (see start() config) |
+| `start(config)` | `start(config_json)` | result | `{"started":true,"epoch_size_sec":N,"max_epoch_gap":N,"registries":[…]}` + `"overrides":{registry:{"epoch_size_sec","max_epoch_gap"}}`, the per-registry table in force, once any call named a registry. config: `{"epoch_size_sec":N (required default), "max_epoch_gap"?:N, "rate_limit"?:N, "provision"?:bool, "allocator"?:{…}\|null, "registries"?:[caip10 \| {"registry_id","epoch_size_sec"?,"max_epoch_gap"?,"rate_limit"?,"allocator"?:{…}\|null,"zone"?:{"peer_id","multiaddrs"}\|null}]}` — spec: epoch size and max gap are per-REGISTRY configuration; a call sets the registries it names and leaves the others in force (see start() config) |
 | `stop()` | `stop()` | result | `{"stopped":true}` |
 | `register(scope, options)` | `register_membership(registry_id, rln_identifier_hex, options_json)` | tstr | public Membership view (below), `"state":"pending"` on a fresh submit; `options_json` is the RegistryOptions ARRAY (below), the common `rate_limit` key defaulted when absent |
-| `get_membership_state(scope)` | `get_membership_state(registry_id, rln_identifier_hex)` | tstr | `{"state":…}` + `membership_hash`/`leaf_index`/`rate_limit` when known; `"unknown"` + `"provisioning":{…}` (below) while provisioning works on the registry |
+| `get_membership_state(scope)` | `get_membership_state(registry_id, rln_identifier_hex)` | tstr | `{"state":…}` + `membership_hash`/`leaf_index`/`rate_limit` when known; `"pending"` also for a registered membership whose leaf the RLN zone serves no path for yet (since 0.21.0); `"unknown"` + `"provisioning":{…}` (below) while provisioning works on the registry |
 | provisioning, one registry (helper) | `ensure_membership(registry_id, options_json)` | tstr | the registry's one live membership as a MembershipState view (from the local cache; any scope counts), else `{"state":"unknown","provisioning":{…}}` after spawning the same pass `start()` runs — registry-wide scope, `options_json` carries only `rate_limit`; delegated keys are `invalid_argument` (a delegated registration is `register_membership`'s). Exists because `start()` is a `result` method (unreachable from QML) and the scope-taking methods refuse the empty scope |
 | `generate_proof(scope, signal, timestamp)` | `generate_proof(registry_id, rln_identifier_hex, signal_hex, timestamp)` | result | RateLimitProof (below) + `"message_id"`, `"epoch_index"`, `"membership_hash"`; epoch derives from `timestamp` (Unix s), must be within now ± `max_epoch_gap`. Fails `permanent` (kind `permanent`) for an epoch below the membership's persisted allocation floor (backwards clock / widened `max_epoch_gap`) or an `epoch_size_sec` its allocations are not bound to — re-register to recover |
 | `generate_proof(scope, signal, timestamp)`, pre-hashed (extension) | `generate_proof_prehashed(registry_id, rln_identifier_hex, signal_hash_hex, timestamp)` | result | As `generate_proof`; `signal_hash_hex` is `hash_to_field_le(signal)` as 32-byte LE hex, decoded strictly (`invalid_argument` unless 32 bytes AND a canonical field element — a value at or above the modulus is refused, never reduced) |
@@ -138,10 +138,10 @@ lp timeouts for (the logos-core default is ~20 s):
 | Method | Budget | Why |
 |---|---|---|
 | `register` | 90 s | a fresh registration first does a synchronous registry-bounds pre-check (one registry read, ≤70 s worst case) before it mints, durably persists, and returns; only the on-chain submission is background. The idempotent short-circuit (a live local membership for the scope) returns in milliseconds |
-| `generate_proof` | 90 s | warm: served from the background-maintained Merkle-path cache, no registry read; cold miss: one registry read (Merkle path, ≤70 s worst case) + proving (~seconds) |
+| `generate_proof` | 90 s | warm: served from the background-maintained Merkle-path cache, no zone query; cold miss: one zone path query and at most one roots query (the allocation client answers each within 8 s) + proving at depth 20 (~0.25 s in a release build on Apple silicon; a cached partial proof leaves ~0.09 s) |
 | `get_registry_parameters` | 90 s | one registry read (≤70 s worst case) |
 | `get_membership_state` | 90 s | one registry read |
-| `get_merkle_proof` / `get_valid_roots` | 90 s | one registry read |
+| `get_merkle_proof` / `get_valid_roots` | 30 s | one zone path query and at most one roots query / one roots query (≤8 s each) |
 | `validate_proof` | 5 s | pure local computation |
 | `get_epoch_quota` | 5 s | pure local state |
 
@@ -153,7 +153,7 @@ args.
 
 | Event | Args (positional order) | Fires when |
 |---|---|---|
-| `membership_state_changed` | `registry_id, rln_identifier, membership_hash, state, previous` | a membership's registry-observed state actually CHANGES — `pending`→`active`, `pending`→`failed`, `active`→`grace_period`/`expired`, observed→`erased` — never for a mere re-observation of the same state |
+| `membership_state_changed` | `registry_id, rln_identifier, membership_hash, state, previous` | a membership's registry-observed state actually CHANGES — `pending`→`active` (since 0.21.0 once the RLN zone serves a checked path for the leaf, the path already cached), `pending`→`failed`, `active`→`grace_period`/`expired`, observed→`erased` — never for a mere re-observation of the same state |
 
 - `rln_identifier` is the registering scope's `rln_identifier_hex`, empty for
   a registry-wide record; consumers filter on `(registry_id,
@@ -388,9 +388,45 @@ keys are registry-specific:
 Listed registries get their valid-root windows warmed immediately
 (`epoch_size_sec` is required — see Epoch semantics). A `registries` entry
 is either a CAIP-10 string or an object setting `epoch_size_sec` /
-`max_epoch_gap` / `rate_limit` (the rate provisioning registers at) for that
-registry; the reply echoes the per-registry table in force under an
-`overrides` key and every registry any call named under `registries`.
+`max_epoch_gap` / `rate_limit` (the rate provisioning registers at) /
+`zone` for that registry; the reply echoes the per-registry table in force
+under an `overrides` key and every registry any call named under
+`registries`.
+
+### Roots and Merkle paths (since 0.21.0)
+
+A `logos` registry keeps no Merkle tree. Its RLN zone builds the depth-20
+tree (leaf `poseidon(id_commitment, rate_limit)`) from the registry's events
+and posts batches on Bedrock; a zone service answers
+`/logos/rln/zone-query/1.0.0`. The module asks it through
+`membership_allocation_client_module` ≥ 0.4.0 (`zone_roots`,
+`zone_merkle_proof`), over that module's own libp2p node, sending the
+registry's config account, the bootstrap peers its allocation requests carry
+(below) and the entry's `"zone": {"peer_id": "<PeerId>", "multiaddrs":
+["<multiaddr>", …]}` when one is given — a service asked before those
+advertising the registry through service discovery.
+
+- **Window.** The zone's newest 5 valid roots (batches adopted or finalized
+  on Bedrock), cut after the newest root whose batch removed a leaf: that
+  root stays valid, older ones are invalid. Refreshed every 10 s; a root a
+  validator does not hold asks for one refresh, at most once per 2 s. Older
+  than 60 s, or the zone answered `not_ready` or served no valid root: cold,
+  and `validate_proof` answers `not_ready`.
+- **Paths.** A path is used or cached only when it has 20 levels, its bits
+  spell the leaf index, its leaf is the membership's own rate commitment, it
+  hashes (zerokit Poseidon) to its root, and that root is in the window
+  (after one refresh). The zone and the allocation client check shape only.
+- **Pending.** A membership the registry reports registered stays `pending`
+  until the zone serves such a path for its leaf (the leaf index from
+  `rln_lez_module.get_membership`, or the allocation grant); meanwhile
+  `generate_proof` answers `not_ready`. The zone serves a fresh
+  registration once its batch is adopted.
+- **Refusals.** The client's `not_ready` and `unknown_membership` are
+  `not_ready` here; `no_provider` (no service answered within its 8 s) is
+  `provider_failure`.
+- **Depth.** The circuit is zerokit's built-in depth-20 circuit; proofs of a
+  0.20.x node (depth 10) do not verify here, nor the reverse. RLN 0.5 runs on
+  new registries.
 
 A call sets the registries it names and leaves every other registry's
 configuration in force: an object entry sets its registry's values (absent

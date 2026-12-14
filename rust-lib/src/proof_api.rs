@@ -2,6 +2,7 @@ use std::sync::Arc;
 
 use crate::config::epoch_params_for;
 use crate::error::{ApiError, ErrorKind};
+use crate::lifecycle::MembershipState;
 use crate::nullifier_log;
 use crate::ok_json;
 use crate::path_cache;
@@ -78,11 +79,25 @@ pub(crate) fn generate_proof_with(
     let store = store?;
     let records = records_for_registry(&store, &registry);
     let candidates = scope_candidates(&records, &rln_id_hex);
-    let selected = select::select(
+    let selected = match select::select(
         &candidates,
         (&registry.canonical, &rln_id_hex),
         &select::Selector::None,
-    )?;
+    ) {
+        Err(e)
+            if e.kind == ErrorKind::NoUsableMembership
+                && candidates
+                    .iter()
+                    .any(|r| !r.quarantined && r.cache.state == MembershipState::Pending) =>
+        {
+            return Err(ApiError::new(
+                ErrorKind::NotReady,
+                "the membership is pending: its registration is not confirmed yet, or the RLN \
+                 zone does not serve its leaf yet; retry",
+            ))
+        }
+        selected => selected?,
+    };
     let hash = selected.hash.as_str();
     let record = store.membership(hash).ok_or_else(|| {
         ApiError::new(ErrorKind::UnknownMembership, "selected membership vanished")
@@ -98,17 +113,20 @@ pub(crate) fn generate_proof_with(
     let eviction_mark = proof::eviction_mark(hash);
     let mut credential = store.unseal_credential(hash)?;
 
+    let member = Member {
+        registry: &registry,
+        hash,
+        leaf_index,
+        id_commitment_hex: &record.identity.identity_commitment,
+        rate_limit,
+    };
     let served = match path_cache::hit(hash, leaf_index) {
         Some(path) => path,
-        None => {
-            path_cache::fill_path_cache(&registry, hash, leaf_index, backend.tree)?;
-            path_cache::hit(hash, leaf_index)
-                .ok_or_else(|| ApiError::internal("path cache: fetched path vanished before use"))?
-        }
+        None => member.fill(backend.tree)?,
     };
     // Before a message id is reserved: a cached root that has left the
     // accepted window is refreshed once, and still-stale is not_ready.
-    let served = refresh_if_root_left_window(&registry, hash, leaf_index, backend.tree, served)?;
+    let served = refresh_if_root_left_window(&member, backend.tree, served)?;
 
     let retain_floor = now_epoch.saturating_sub(gap);
     let message_id =
@@ -132,6 +150,16 @@ pub(crate) fn generate_proof_with(
         obj.insert("epoch_index".to_string(), epoch.into());
         obj.insert("membership_hash".to_string(), hash.into());
         obj.insert("proof_canonical".to_string(), rlp.canonical_hex().into());
+        obj.insert(
+            "reservation".to_string(),
+            serde_json::json!({
+                "registry_id": registry.canonical,
+                "rln_identifier": rln_id_hex,
+                "membership_hash": hash,
+                "epoch": epoch,
+                "message_id": message_id,
+            }),
+        );
     }
     Ok(out)
 }
@@ -145,23 +173,39 @@ fn root_left_window(canonical: &str, root: Option<[u8; 32]>) -> bool {
     }
 }
 
-/// Refill once when the cached root has left the accepted-root window, then
-/// re-check the window `fill_path_cache` just published. Still outside: a
-/// retryable error, and the caller has not reserved a message id.
-fn refresh_if_root_left_window(
-    registry: &registry_id::CanonicalRegistryId,
-    hash: &str,
+/// The membership a proof is generated for, as its path is fetched.
+struct Member<'a> {
+    registry: &'a registry_id::CanonicalRegistryId,
+    hash: &'a str,
     leaf_index: u64,
+    id_commitment_hex: &'a str,
+    rate_limit: u64,
+}
+
+impl Member<'_> {
+    /// Fetch, check and publish the zone's path for this membership's leaf.
+    fn fill(&self, tree: &dyn TreeSource) -> Result<path_cache::ServedPath, ApiError> {
+        let leaf = path_cache::member_leaf(self.id_commitment_hex, self.rate_limit)?;
+        path_cache::fill_path_cache(self.registry, self.hash, self.leaf_index, &leaf, tree)?;
+        path_cache::hit(self.hash, self.leaf_index)
+            .ok_or_else(|| ApiError::internal("path cache: fetched path vanished before use"))
+    }
+}
+
+/// Refill once when the cached root has left the accepted-root window, then
+/// re-check the window. Still outside: a retryable error, and the caller has
+/// not reserved a message id.
+fn refresh_if_root_left_window(
+    member: &Member<'_>,
     tree: &dyn TreeSource,
     mut served: path_cache::ServedPath,
 ) -> Result<path_cache::ServedPath, ApiError> {
-    if !root_left_window(&registry.canonical, served.root) {
+    let canonical = &member.registry.canonical;
+    if !root_left_window(canonical, served.root) {
         return Ok(served);
     }
-    path_cache::fill_path_cache(registry, hash, leaf_index, tree)?;
-    served = path_cache::hit(hash, leaf_index)
-        .ok_or_else(|| ApiError::internal("path cache: fetched path vanished before use"))?;
-    if root_left_window(&registry.canonical, served.root) {
+    served = member.fill(tree)?;
+    if root_left_window(canonical, served.root) {
         return Err(ApiError::new(
             ErrorKind::NotReady,
             "membership root is outside the accepted-root window; retry",
@@ -321,6 +365,7 @@ pub(crate) fn validate_proof_with(
     let retain_floor = now_epoch.saturating_sub(gap);
     let view = match nullifier_log::record_verified(
         &registry.canonical,
+        size,
         expected_epoch,
         rlp.nullifier(),
         rlp.share_x(),
@@ -329,6 +374,7 @@ pub(crate) fn validate_proof_with(
     ) {
         nullifier_log::RecordOutcome::Fresh => views::VerdictReply::verdict("valid"),
         nullifier_log::RecordOutcome::Duplicate => views::VerdictReply::verdict("duplicate"),
+        nullifier_log::RecordOutcome::BelowFloor => views::VerdictReply::verdict("invalid"),
         nullifier_log::RecordOutcome::Collision { prior_x, prior_y } => {
             let recovered_secret = proof::recover_identity_secret_hex(
                 (prior_x, prior_y),
@@ -381,6 +427,67 @@ pub(crate) fn get_epoch_quota_impl(
         rate_limit,
         remaining,
     ))
+}
+
+pub(crate) fn release_message_id_impl(
+    store: Result<Arc<Store>, ApiError>,
+    registry_id_raw: &str,
+    rln_identifier_hex: &str,
+    epoch: i64,
+    message_id: i64,
+) -> Result<serde_json::Value, ApiError> {
+    let (registry, _, rln_id_hex) = parse_scope(registry_id_raw, rln_identifier_hex)?;
+    if epoch < 0 {
+        return Err(ApiError::new(
+            ErrorKind::InvalidArgument,
+            "epoch must be non-negative",
+        ));
+    }
+    if message_id < 0 {
+        return Err(ApiError::new(
+            ErrorKind::InvalidArgument,
+            "message_id must be non-negative",
+        ));
+    }
+    let epoch_u64 = epoch as u64;
+    let message_id_u64 = message_id as u64;
+    let (size, _gap) = epoch_params_for(&registry.canonical)?;
+    let now_epoch = rate_limit::current_epoch(now_unix(), size);
+    if epoch_u64 != now_epoch {
+        return Err(ApiError::new(
+            ErrorKind::InvalidArgument,
+            format!("release_message_id requires the current epoch ({now_epoch}), got {epoch_u64}"),
+        ));
+    }
+
+    let store = store?;
+    let records = records_for_registry(&store, &registry);
+    let candidates = scope_candidates(&records, &rln_id_hex);
+    let selected = select::select(
+        &candidates,
+        (&registry.canonical, &rln_id_hex),
+        &select::Selector::None,
+    )?;
+    let hash = selected.hash.as_str();
+    let record = store.membership(hash).ok_or_else(|| {
+        ApiError::new(ErrorKind::UnknownMembership, "selected membership vanished")
+    })?;
+    let rate_limit = record.cache.rate_limit.unwrap_or(0);
+    let remaining = store.release_message_id(
+        hash,
+        &rln_id_hex,
+        epoch_u64,
+        message_id_u64,
+        rate_limit,
+        size,
+    )?;
+    Ok(serde_json::json!({
+        "released": true,
+        "epoch_index": epoch_u64,
+        "message_id": message_id_u64,
+        "membership_hash": hash,
+        "remaining": remaining,
+    }))
 }
 
 pub(crate) fn get_registry_parameters_impl(
@@ -1303,25 +1410,10 @@ mod tests {
         root
     }
 
-    fn depth10_elements(sibling0: &str) -> Vec<String> {
+    fn planted_elements(sibling0: &str) -> Vec<String> {
         let mut elements = vec!["00".repeat(32); proof::RLN_TREE_DEPTH];
         elements[0] = sibling0.to_string();
         elements
-    }
-
-    fn depth10_proof(root: [u8; 32], sibling0: &str, valid: &[[u8; 32]]) -> serde_json::Value {
-        serde_json::json!({
-            "depth": proof::RLN_TREE_DEPTH,
-            "leaf": "00".repeat(32),
-            "leaf_index": 5,
-            "path_elements": depth10_elements(sibling0),
-            "path_indices": vec![0u64; proof::RLN_TREE_DEPTH],
-            "root": registry_id::bytes_to_hex(&root),
-            "valid_roots": valid
-                .iter()
-                .map(|r| registry_id::bytes_to_hex(r))
-                .collect::<Vec<_>>(),
-        })
     }
 
     struct OpenMembership {
@@ -1329,6 +1421,8 @@ mod tests {
         store: Arc<Store>,
         hash: String,
         rln_id_hex: String,
+        /// Its leaf at rate 100.
+        leaf: [u8; 32],
         _imp: crate::test_support::TestImp,
     }
 
@@ -1359,14 +1453,21 @@ mod tests {
             store,
             hash,
             rln_id_hex,
+            leaf: proof::rate_commitment(&commitment_hex, 100).expect("leaf"),
             _imp: imp,
         }
     }
 
-    fn install_proof_tree(proof: Option<serde_json::Value>) {
+    /// The zone answers `proof` to zone_merkle_proof and serves `window` as
+    /// its valid roots.
+    fn install_zone_tree(proof: Option<serde_json::Value>, window: &[[u8; 32]]) {
         use crate::provider::fake::{self, FakePayer, FakeRegistry, FakeTree};
+        let roots: Vec<([u8; 32], bool)> = window.iter().map(|r| (*r, false)).collect();
         crate::test_support::install_backend(fake::backend(
-            FakeTree { proof, roots: None },
+            FakeTree {
+                proof,
+                roots: (!roots.is_empty()).then(|| crate::test_support::roots_reply(&roots)),
+            },
             FakeRegistry::default(),
             FakePayer::default(),
         ));
@@ -1394,14 +1495,14 @@ mod tests {
         let new_root = le_root(2);
         path_cache::set_rooted_path_for_test(
             &opened.hash,
-            depth10_elements(&"00".repeat(32)),
+            planted_elements(&"00".repeat(32)),
             vec![0u8; proof::RLN_TREE_DEPTH],
             5,
             new_root,
         );
         let version = path_cache::hit(&opened.hash, 5).unwrap().version;
         roots::set_window_for_test(registry, vec![new_root], now_unix());
-        install_proof_tree(None);
+        install_zone_tree(None, &[]);
 
         let out = generate_proof_impl(
             Ok(Arc::clone(&opened.store)),
@@ -1436,18 +1537,21 @@ mod tests {
         let registry = "fakens:local:root-stale";
         let opened = open_membership("stale", registry);
         let old_root = le_root(1);
-        let new_root = le_root(2);
+        let tree = crate::test_support::TestTree::new(&[
+            (5, opened.leaf),
+            (4, crate::test_support::TestTree::leaf(3, 100)),
+        ]);
+        let new_root = tree.root();
         path_cache::set_rooted_path_for_test(
             &opened.hash,
-            depth10_elements(&format!("04{}", "00".repeat(31))),
+            planted_elements(&format!("04{}", "00".repeat(31))),
             vec![0u8; proof::RLN_TREE_DEPTH],
             5,
             old_root,
         );
         let before = path_cache::hit(&opened.hash, 5).unwrap();
         roots::set_window_for_test(registry, vec![new_root], now_unix());
-        let sibling = format!("03{}", "00".repeat(31));
-        install_proof_tree(Some(depth10_proof(new_root, &sibling, &[new_root])));
+        install_zone_tree(Some(tree.proof_reply(5)), &[new_root]);
 
         let out = generate_proof_impl(
             Ok(Arc::clone(&opened.store)),
@@ -1480,20 +1584,19 @@ mod tests {
         let registry = "fakens:local:root-stuck";
         let opened = open_membership("stuck", registry);
         let stale = le_root(3);
-        let old_root = le_root(1);
         let new_root = le_root(2);
         path_cache::set_rooted_path_for_test(
             &opened.hash,
-            depth10_elements(&"00".repeat(32)),
+            planted_elements(&"00".repeat(32)),
             vec![0u8; proof::RLN_TREE_DEPTH],
             5,
             stale,
         );
         let before = path_cache::hit(&opened.hash, 5).unwrap().version;
         roots::set_window_for_test(registry, vec![new_root], now_unix());
-        // The proof's valid_roots omit its own root, so the refill adopts a
-        // window the new path is still outside.
-        install_proof_tree(Some(depth10_proof(old_root, &"00".repeat(32), &[new_root])));
+        // The zone's path hashes to a root its own window does not hold.
+        let tree = crate::test_support::TestTree::new(&[(5, opened.leaf)]);
+        install_zone_tree(Some(tree.proof_reply(5)), &[new_root]);
         assert_eq!(
             budget_left(&opened.store, &opened.hash, &opened.rln_id_hex),
             100
@@ -1514,11 +1617,11 @@ mod tests {
             "got: {}",
             err.message
         );
-        let after = path_cache::hit(&opened.hash, 5).expect("refill still publishes");
-        assert_eq!(after.root, Some(old_root));
-        assert!(
-            after.version > before,
-            "the refusal happens after one refresh"
+        let after = path_cache::hit(&opened.hash, 5).expect("the old path stays");
+        assert_eq!(after.root, Some(stale));
+        assert_eq!(
+            after.version, before,
+            "a path outside the window is never published"
         );
         assert_eq!(
             budget_left(&opened.store, &opened.hash, &opened.rln_id_hex),
@@ -1527,5 +1630,287 @@ mod tests {
         );
 
         close_membership(&opened);
+    }
+
+    #[test]
+    fn validate_proof_returns_invalid_on_below_floor_after_widening_gap() {
+        let _serial = crate::lock(&TEST_GLOBAL_LOCK);
+        reset_config_for_test();
+        nullifier_log::reset_for_test();
+        // Use max_epoch_gap=3 with old_epoch=now_epoch-2 so a 600s boundary
+        // crossing during debug Groth16 proving cannot push old_epoch outside
+        // the initial window before it is seeded.
+        start_impl(r#"{"epoch_size_sec": 600, "max_epoch_gap": 3}"#).unwrap();
+
+        let registry = format!("logos:local:{}", "ee".repeat(32));
+        let rln_id = [9u8; 32];
+        let rln_id_hex = registry_id::bytes_to_hex(&rln_id);
+        let now_epoch = rate_limit::current_epoch(now_unix(), epoch_size().unwrap());
+
+        let old_epoch = now_epoch - 2;
+        let old_sig = b"re-admitted-epoch-signal";
+        let old_proof = proof::generate_for_test(&[7u8; 32], old_sig, old_epoch, &rln_id);
+        roots::set_window_for_test(&registry, vec![old_proof.root()], now_unix());
+        let seeded = validate_proof_impl(
+            &registry,
+            &rln_id_hex,
+            &registry_id::bytes_to_hex(old_sig),
+            &(old_epoch * 600).to_string(),
+            &old_proof.to_json().to_string(),
+        )
+        .unwrap();
+        assert_eq!(seeded, serde_json::json!({ "verdict": "valid" }));
+
+        start_impl(r#"{"epoch_size_sec": 600, "max_epoch_gap": 1}"#).unwrap();
+        let cur_epoch = rate_limit::current_epoch(now_unix(), epoch_size().unwrap());
+        let cur_sig = b"current-epoch-signal";
+        let cur_proof = proof::generate_for_test(&[7u8; 32], cur_sig, cur_epoch, &rln_id);
+        roots::set_window_for_test(&registry, vec![cur_proof.root()], now_unix());
+        let first = validate_proof_impl(
+            &registry,
+            &rln_id_hex,
+            &registry_id::bytes_to_hex(cur_sig),
+            &(cur_epoch * 600).to_string(),
+            &cur_proof.to_json().to_string(),
+        )
+        .unwrap();
+        assert_eq!(first, serde_json::json!({ "verdict": "valid" }));
+
+        start_impl(r#"{"epoch_size_sec": 600, "max_epoch_gap": 3}"#).unwrap();
+        roots::set_window_for_test(&registry, vec![old_proof.root()], now_unix());
+
+        let out = validate_proof_impl(
+            &registry,
+            &rln_id_hex,
+            &registry_id::bytes_to_hex(old_sig),
+            &(old_epoch * 600).to_string(),
+            &old_proof.to_json().to_string(),
+        )
+        .unwrap();
+        assert_eq!(out, serde_json::json!({ "verdict": "invalid" }));
+
+        nullifier_log::reset_for_test();
+        reset_config_for_test();
+        start_impl(r#"{"epoch_size_sec": 600}"#).unwrap();
+    }
+
+    #[test]
+    fn release_message_id_reclaims_slot_updates_quota_and_enforces_invariants() {
+        let _serial = crate::lock(&TEST_GLOBAL_LOCK);
+        reset_config_for_test();
+        let registry = "fakens:local:release-id";
+        let now_ts = now_unix();
+        let epoch_before = rate_limit::current_epoch(now_ts, 600) as i64;
+        let err = release_message_id_impl(no_store(), registry, &"09".repeat(32), epoch_before, 0)
+            .unwrap_err();
+        assert_eq!(err.kind, ErrorKind::NotReady);
+
+        start_impl(r#"{"epoch_size_sec": 600, "provision": false}"#).unwrap();
+        let opened = open_membership("release-id", registry);
+        let tree = crate::test_support::TestTree::new(&[(5, opened.leaf)]);
+        install_zone_tree(Some(tree.proof_reply(5)), &[tree.root()]);
+
+        let ts = now_unix().to_string();
+        let first = generate_proof_impl(
+            Ok(Arc::clone(&opened.store)),
+            registry,
+            &opened.rln_id_hex,
+            "aa",
+            &ts,
+        )
+        .expect("first proof");
+        let epoch = first["epoch_index"].as_u64().unwrap();
+        assert_eq!(first["message_id"].as_u64(), Some(0));
+        assert_eq!(
+            first["reservation"],
+            serde_json::json!({
+                "registry_id": registry,
+                "rln_identifier": opened.rln_id_hex,
+                "membership_hash": opened.hash,
+                "epoch": epoch,
+                "message_id": 0,
+            })
+        );
+
+        let signal_hash_hex = format!("01{}", "00".repeat(31));
+        let second = generate_proof_with(
+            Ok(Arc::clone(&opened.store)),
+            registry,
+            &opened.rln_id_hex,
+            SignalArg::Prehashed(&signal_hash_hex),
+            &ts,
+        )
+        .expect("second (prehashed) proof");
+        assert_eq!(second["message_id"].as_u64(), Some(1));
+        assert_eq!(second["reservation"]["message_id"].as_u64(), Some(1));
+
+        let quota = get_epoch_quota_impl(
+            Ok(Arc::clone(&opened.store)),
+            registry,
+            &opened.rln_id_hex,
+            &ts,
+        )
+        .unwrap();
+        assert_eq!(quota["remaining"].as_u64(), Some(98));
+
+        // Release message_id 0 -> quota increases from 98 to 99.
+        let rel = release_message_id_impl(
+            Ok(Arc::clone(&opened.store)),
+            registry,
+            &opened.rln_id_hex,
+            epoch as i64,
+            0,
+        )
+        .expect("release id 0");
+        assert_eq!(rel["released"], serde_json::json!(true));
+        assert_eq!(rel["epoch_index"].as_u64(), Some(epoch));
+        assert_eq!(rel["message_id"].as_u64(), Some(0));
+        assert_eq!(rel["remaining"].as_u64(), Some(99));
+
+        let quota_after = get_epoch_quota_impl(
+            Ok(Arc::clone(&opened.store)),
+            registry,
+            &opened.rln_id_hex,
+            &ts,
+        )
+        .unwrap();
+        assert_eq!(quota_after["remaining"].as_u64(), Some(99));
+
+        // Double release must fail.
+        let dup = release_message_id_impl(
+            Ok(Arc::clone(&opened.store)),
+            registry,
+            &opened.rln_id_hex,
+            epoch as i64,
+            0,
+        )
+        .unwrap_err();
+        assert_eq!(dup.kind, ErrorKind::InvalidArgument);
+        assert!(dup.message.contains("already released"), "{}", dup.message);
+
+        // Unallocated message_id must fail.
+        let unalloc = release_message_id_impl(
+            Ok(Arc::clone(&opened.store)),
+            registry,
+            &opened.rln_id_hex,
+            epoch as i64,
+            2,
+        )
+        .unwrap_err();
+        assert_eq!(unalloc.kind, ErrorKind::InvalidArgument);
+        assert!(unalloc.message.contains("not allocated"), "{}", unalloc.message);
+
+        // Wrong / stale / future / negative epochs and negative message_id must fail.
+        for (bad_epoch, bad_id) in [
+            (epoch as i64 - 1, 1),
+            (epoch as i64 + 1, 1),
+            (-1, 1),
+            (epoch as i64, -1),
+        ] {
+            let err = release_message_id_impl(
+                Ok(Arc::clone(&opened.store)),
+                registry,
+                &opened.rln_id_hex,
+                bad_epoch,
+                bad_id,
+            )
+            .unwrap_err();
+            assert_eq!(err.kind, ErrorKind::InvalidArgument);
+        }
+
+        // Next generate_proof reuses reclaimed message_id 0, then allocates fresh 2.
+        let third = generate_proof_impl(
+            Ok(Arc::clone(&opened.store)),
+            registry,
+            &opened.rln_id_hex,
+            "bb",
+            &ts,
+        )
+        .expect("reused proof");
+        assert_eq!(third["message_id"].as_u64(), Some(0));
+        let fourth = generate_proof_impl(
+            Ok(Arc::clone(&opened.store)),
+            registry,
+            &opened.rln_id_hex,
+            "cc",
+            &ts,
+        )
+        .expect("fresh proof");
+        assert_eq!(fourth["message_id"].as_u64(), Some(2));
+        let quota_final = get_epoch_quota_impl(
+            Ok(Arc::clone(&opened.store)),
+            registry,
+            &opened.rln_id_hex,
+            &ts,
+        )
+        .unwrap();
+        assert_eq!(quota_final["remaining"].as_u64(), Some(97));
+
+        close_membership(&opened);
+        crate::stop_impl().unwrap();
+        crate::worker::reset_for_test();
+    }
+
+    /// The whole path at depth 20: the zone serves a tree built here, the
+    /// proof is generated from its checked path and validates against the
+    /// window the zone serves.
+    #[test]
+    fn a_depth_20_proof_from_a_zone_tree_generates_and_validates() {
+        use crate::test_support::TestTree;
+        let _serial = crate::lock(&TEST_GLOBAL_LOCK);
+        nullifier_log::reset_for_test();
+        start_impl(r#"{"epoch_size_sec": 600, "provision": false}"#).unwrap();
+        let registry = "fakens:local:zone-tree-20";
+        let opened = open_membership("tree20", registry);
+        let tree = TestTree::new(&[
+            (0, TestTree::leaf(1, 100)),
+            (4, TestTree::leaf(2, 300)),
+            (5, opened.leaf),
+            (9, TestTree::leaf(3, 20)),
+            ((1 << 20) - 1, TestTree::leaf(4, 600)),
+        ]);
+        let older = TestTree::new(&[(5, opened.leaf)]).root();
+        install_zone_tree(Some(tree.proof_reply(5)), &[tree.root(), older]);
+        let ts = now_unix().to_string();
+
+        let out = generate_proof_impl(
+            Ok(Arc::clone(&opened.store)),
+            registry,
+            &opened.rln_id_hex,
+            "aa",
+            &ts,
+        )
+        .expect("proves from the zone's path");
+        assert_eq!(
+            out["root"],
+            registry_id::bytes_to_hex(&tree.root()),
+            "the circuit's root is the zone's"
+        );
+        assert_eq!(
+            roots::window(registry),
+            Some(vec![tree.root(), older]),
+            "the window the root was checked in"
+        );
+        let proof_json = out.to_string();
+        assert_eq!(
+            validate_proof_impl(registry, &opened.rln_id_hex, "aa", &ts, &proof_json).unwrap(),
+            serde_json::json!({ "verdict": "valid" })
+        );
+        assert_eq!(
+            validate_proof_impl(registry, &opened.rln_id_hex, "ab", &ts, &proof_json).unwrap(),
+            serde_json::json!({ "verdict": "invalid" })
+        );
+
+        roots::set_window_for_test(registry, vec![older], now_unix());
+        roots::reset_nudge_for_test();
+        assert_eq!(
+            validate_proof_impl(registry, &opened.rln_id_hex, "aa", &ts, &proof_json).unwrap(),
+            serde_json::json!({ "verdict": "invalid" }),
+            "a root outside the window is refused"
+        );
+
+        close_membership(&opened);
+        crate::stop_impl().unwrap();
+        crate::worker::reset_for_test();
     }
 }
