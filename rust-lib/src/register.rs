@@ -3,7 +3,10 @@ use std::sync::{Arc, Mutex, Weak};
 use crate::config::{epoch_params_for, DEFAULT_RATE_LIMIT};
 use crate::delegated::{delegated_request_args, DelegatedOptions};
 use crate::error::{ApiError, ErrorKind};
-use crate::lifecycle::{self, note_granted_by, CacheState, MembershipState, StoredCredential};
+use crate::lifecycle::{
+    self, note_granted_by, AllocationNote, CacheState, FallbackCode, MembershipRecord,
+    MembershipState, StoredCredential,
+};
 use crate::poller;
 use crate::proof;
 use crate::proof_api::proof_error;
@@ -92,9 +95,24 @@ pub(crate) const ALLOCATION_FAILED: &str = "allocation_failed";
 
 #[derive(Debug, PartialEq, Eq)]
 enum AllocationFailure {
-    Unconfirmed(String),
+    Unconfirmed { error: String, timeout: bool },
     DiscoveryMiss(String),
+    Unavailable { error: String, retryable: bool },
+    CredentialUsed(String),
     Failed(String),
+}
+
+fn is_transient_not_submitted(error: &str) -> bool {
+    let lower = error.to_lowercase();
+    [
+        "send_failed: sequencer:",
+        "send_failed: chain time unavailable",
+        "send_failed: no reply from the wallet",
+        "register_member: empty reply",
+        "object_unavailable",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
 }
 
 impl AllocationFailure {
@@ -111,9 +129,35 @@ impl AllocationFailure {
             None => kind.to_owned(),
         };
         let discovery = reply.get("discovery").and_then(serde_json::Value::as_str);
-        Some(match (kind, discovery) {
-            ("unconfirmed", _) => Self::Unconfirmed(error),
-            ("no_provider", Some("not_joined" | "none_advertising")) => Self::DiscoveryMiss(error),
+        let reason = reply.get("reason").and_then(serde_json::Value::as_str);
+        let lower = error.to_lowercase();
+        let is_timeout =
+            reason == Some("timeout") || lower.contains("timeout") || lower.contains("timed out");
+        Some(match (kind, discovery, reason) {
+            ("unconfirmed", _, _) => Self::Unconfirmed {
+                error,
+                timeout: is_timeout,
+            },
+            ("no_provider", Some("not_joined" | "none_advertising"), _) => {
+                Self::DiscoveryMiss(error)
+            }
+            ("no_provider", Some("unavailable"), _) => Self::Unavailable {
+                error,
+                retryable: false,
+            },
+            ("no_provider", None, _) => Self::Unavailable {
+                error,
+                retryable: true,
+            },
+            ("not_submitted", _, _) if is_transient_not_submitted(&error) => Self::Unavailable {
+                error,
+                retryable: true,
+            },
+            ("refused", _, Some("credential_used")) => Self::CredentialUsed(error),
+            ("failed", _, _) if is_timeout => Self::Unconfirmed {
+                error,
+                timeout: true,
+            },
             _ => Self::Failed(error),
         })
     }
@@ -134,6 +178,16 @@ pub(crate) fn register_refusal(reply: &str) -> Option<String> {
         .map(str::to_owned)
 }
 
+fn is_ambiguous_send_refusal(reply: &str, why: &str) -> bool {
+    let explicit = serde_json::from_str::<serde_json::Value>(reply)
+        .ok()
+        .and_then(|v| v.get("unconfirmed").and_then(serde_json::Value::as_bool))
+        == Some(true);
+    explicit
+        || why.starts_with("send_failed: sequencer:")
+        || why == "send_failed: no tx_hash in the send reply"
+}
+
 pub(crate) fn funded_submit_callback(
     store: Weak<Store>,
     hash: String,
@@ -142,6 +196,12 @@ pub(crate) fn funded_submit_callback(
         let update = match store.upgrade() {
             Some(store) => store.update_cache(&hash, |m| match result {
                 Ok(reply) => match register_refusal(&reply) {
+                    Some(why) if is_ambiguous_send_refusal(&reply, &why) => {
+                        eprintln!(
+                            "membership register callback (unconfirmed): {why}; {hash} stays \
+                             pending until the registry shows it or its confirmation window ends"
+                        );
+                    }
                     Some(why) => m.record_async_submit_error(&why, false),
                     None if m.state != MembershipState::Pending => {}
                     None => {
@@ -201,22 +261,84 @@ pub(crate) fn delegated_submit_callback(
                             })
                     });
                     match failure {
-                        Some(AllocationFailure::Unconfirmed(msg)) => {
+                        Some(AllocationFailure::Unconfirmed { error, timeout }) => {
                             note_granted_by(&hash, &v);
+                            if m.state == MembershipState::Pending {
+                                let clamped =
+                                    now_unix().saturating_add(lifecycle::CONFIRMATION_WINDOW_SECS);
+                                m.confirm_deadline = Some(match m.confirm_deadline {
+                                    Some(existing) => existing.min(clamped),
+                                    None => clamped,
+                                });
+                                lifecycle::note_allocation_outcome(
+                                    &hash,
+                                    AllocationNote {
+                                        code: FallbackCode::Timeout,
+                                        retryable: true,
+                                        detail: Some(error.clone()),
+                                    },
+                                );
+                            }
+                            let label = if timeout { "timed out" } else { "unconfirmed" };
                             eprintln!(
-                                "membership delegated: {msg}; {hash} stays pending until the \
-                                 registry shows it or its confirmation window ends"
+                                "membership delegated ({label}): {error}; {hash} stays pending until \
+                                 the registry shows it or its confirmation window ends"
                             );
                             return;
                         }
                         Some(AllocationFailure::DiscoveryMiss(msg)) => {
                             if m.state == MembershipState::Pending {
-                                lifecycle::note_discovery_miss(&hash);
+                                lifecycle::note_allocation_outcome(
+                                    &hash,
+                                    AllocationNote {
+                                        code: FallbackCode::NotFound,
+                                        retryable: true,
+                                        detail: None,
+                                    },
+                                );
+                            }
+                            fail_pending(m, &msg);
+                            return;
+                        }
+                        Some(AllocationFailure::Unavailable { error, retryable }) => {
+                            if m.state == MembershipState::Pending {
+                                lifecycle::note_allocation_outcome(
+                                    &hash,
+                                    AllocationNote {
+                                        code: FallbackCode::Unavailable,
+                                        retryable,
+                                        detail: None,
+                                    },
+                                );
+                            }
+                            fail_pending(m, &error);
+                            return;
+                        }
+                        Some(AllocationFailure::CredentialUsed(msg)) => {
+                            if m.state == MembershipState::Pending {
+                                lifecycle::note_allocation_outcome(
+                                    &hash,
+                                    AllocationNote {
+                                        code: FallbackCode::CredentialUsed,
+                                        retryable: false,
+                                        detail: None,
+                                    },
+                                );
                             }
                             fail_pending(m, &msg);
                             return;
                         }
                         Some(AllocationFailure::Failed(msg)) => {
+                            if m.state == MembershipState::Pending {
+                                lifecycle::note_allocation_outcome(
+                                    &hash,
+                                    AllocationNote {
+                                        code: FallbackCode::Refused,
+                                        retryable: false,
+                                        detail: None,
+                                    },
+                                );
+                            }
                             fail_pending(m, &msg);
                             return;
                         }
@@ -276,6 +398,72 @@ pub(crate) fn delegated_submit_callback(
 pub(crate) static REGISTER_IN_FLIGHT: Mutex<Option<std::collections::HashSet<(String, String)>>> =
     Mutex::new(None);
 
+const MAX_FUNDED_PER_REGISTRY_ENV: &str = "RLN_MAX_FUNDED_PER_REGISTRY";
+pub(crate) const DEFAULT_MAX_FUNDED_PER_REGISTRY: usize = 4;
+const MAX_FUNDED_PER_REGISTRY_LIMIT: usize = 1024;
+
+static FUNDED_IN_FLIGHT: Mutex<Option<std::collections::HashMap<String, usize>>> = Mutex::new(None);
+
+fn parse_funded_cap(raw: Option<&str>) -> Result<usize, ApiError> {
+    match raw.map(str::trim).filter(|s| !s.is_empty()) {
+        None => Ok(DEFAULT_MAX_FUNDED_PER_REGISTRY),
+        Some(text) => text
+            .parse::<usize>()
+            .ok()
+            .filter(|&n| n <= MAX_FUNDED_PER_REGISTRY_LIMIT)
+            .ok_or_else(|| {
+                ApiError::new(
+                    ErrorKind::Permanent,
+                    format!(
+                        "{MAX_FUNDED_PER_REGISTRY_ENV} must be an integer in \
+                         0..={MAX_FUNDED_PER_REGISTRY_LIMIT} (got '{text}')"
+                    ),
+                )
+            }),
+    }
+}
+
+#[derive(Debug)]
+struct FundedClaim(String);
+
+impl FundedClaim {
+    fn take(
+        registry: &str,
+        live_count: usize,
+        raw_env: Option<&str>,
+    ) -> Result<Self, ApiError> {
+        let cap = parse_funded_cap(raw_env)?;
+        let mut map = lock(&FUNDED_IN_FLIGHT);
+        let map = map.get_or_insert_with(std::collections::HashMap::new);
+        let in_flight = *map.get(registry).unwrap_or(&0);
+        if live_count.saturating_add(in_flight) >= cap {
+            return Err(ApiError::new(
+                ErrorKind::Permanent,
+                format!(
+                    "funded_membership_cap_reached: registry {registry} already has \
+                     {live_count} live membership(s) ({in_flight} in flight; limit {cap}, \
+                     set {MAX_FUNDED_PER_REGISTRY_ENV} to adjust)"
+                ),
+            ));
+        }
+        *map.entry(registry.to_string()).or_insert(0) += 1;
+        Ok(Self(registry.to_string()))
+    }
+}
+
+impl Drop for FundedClaim {
+    fn drop(&mut self) {
+        if let Some(map) = lock(&FUNDED_IN_FLIGHT).as_mut() {
+            if let Some(n) = map.get_mut(&self.0) {
+                *n = n.saturating_sub(1);
+                if *n == 0 {
+                    map.remove(&self.0);
+                }
+            }
+        }
+    }
+}
+
 pub(crate) struct RegisterClaim((String, String));
 
 impl RegisterClaim {
@@ -320,6 +508,26 @@ pub(crate) fn register_impl(
     )
 }
 
+fn reusable_delegated_record(
+    records: &[Arc<MembershipRecord>],
+    rln_id_hex: &str,
+) -> Option<Arc<MembershipRecord>> {
+    records
+        .iter()
+        .filter(|r| {
+            !r.quarantined
+                && r.identity.rln_identifier == rln_id_hex
+                && r.cache.state == MembershipState::Failed
+                && r.cache.first_active_at.is_none()
+                && r.cache.failed_reason.as_deref().is_some_and(|why| {
+                    (why == WINDOW_ELAPSED || why.starts_with(ALLOCATION_FAILED))
+                        && !why.contains("invalid_commitment")
+                })
+        })
+        .max_by_key(|r| r.identity.submitted_at)
+        .map(Arc::clone)
+}
+
 pub(crate) fn register_scoped(
     store: Result<Arc<Store>, ApiError>,
     registry: &registry_id::CanonicalRegistryId,
@@ -349,6 +557,21 @@ pub(crate) fn register_scoped(
         ));
     }
 
+    let _funded_claim = if delegated.is_none() {
+        let live_count = records
+            .iter()
+            .filter(|r| !r.quarantined && r.cache.state.is_live())
+            .count();
+        let env_cap = std::env::var(MAX_FUNDED_PER_REGISTRY_ENV).ok();
+        Some(FundedClaim::take(
+            &registry.canonical,
+            live_count,
+            env_cap.as_deref(),
+        )?)
+    } else {
+        None
+    };
+
     match backend.registry.get_registry_bounds(registry) {
         Ok(bounds) => {
             let max = bounds.get("max_rate_limit").and_then(|x| x.as_u64());
@@ -364,39 +587,63 @@ pub(crate) fn register_scoped(
                 ));
             }
         }
+        Err(e) if !is_retryable_submit_error(&e) => return Err(e),
         Err(e) => eprintln!("register: bounds pre-check skipped: {}", e.message),
     }
 
-    let (commitment_hex, secret_hash_hex) = proof::generate_identity().map_err(proof_error)?;
-    let credential = StoredCredential {
-        identity_commitment: commitment_hex.clone(),
-        identity_secret_hash: secret_hash_hex,
-        registry_id: registry.canonical.clone(),
-    };
-    let commitment = registry_id::hex_to_bytes32(&commitment_hex)
-        .ok_or_else(|| ApiError::internal("generated commitment is not 32 bytes"))?;
-    let hash = registry_id::membership_hash(&registry.canonical, &commitment);
+    let (hash, commitment_hex) = match delegated
+        .and_then(|_| reusable_delegated_record(&records, rln_id_hex))
+    {
+        Some(existing) => {
+            if !store.is_unlocked() {
+                return Err(ApiError::new(
+                    ErrorKind::Locked,
+                    "unlock_keystore before registering",
+                ));
+            }
+            let deadline = delegated_confirm_deadline(now_unix());
+            store.update_cache(&existing.hash, |m| {
+                m.state = MembershipState::Pending;
+                m.rate_limit = Some(rate_limit);
+                m.failed_reason = None;
+                m.retryable = None;
+                m.confirm_deadline = Some(deadline);
+            })?;
+            (
+                existing.hash.clone(),
+                existing.identity.identity_commitment.clone(),
+            )
+        }
+        None => {
+            let (commitment_hex, secret_hash_hex) =
+                proof::generate_identity().map_err(proof_error)?;
+            let credential = StoredCredential {
+                identity_commitment: commitment_hex.clone(),
+                identity_secret_hash: secret_hash_hex,
+                registry_id: registry.canonical.clone(),
+            };
+            let commitment = registry_id::hex_to_bytes32(&commitment_hex)
+                .ok_or_else(|| ApiError::internal("generated commitment is not 32 bytes"))?;
+            let hash = registry_id::membership_hash(&registry.canonical, &commitment);
 
-    let identity = sealed_store::format::IdentityBlock {
-        registry_id: registry.canonical.clone(),
-        rln_identifier: rln_id_hex.to_string(),
-        identity_commitment: commitment_hex,
-        submitted_at: now_unix(),
+            let identity = sealed_store::format::IdentityBlock {
+                registry_id: registry.canonical.clone(),
+                rln_identifier: rln_id_hex.to_string(),
+                identity_commitment: commitment_hex.clone(),
+                submitted_at: now_unix(),
+            };
+            store.insert(&hash, identity, &credential, rate_limit)?;
+            if delegated.is_some() {
+                let deadline = delegated_confirm_deadline(now_unix());
+                store.update_cache(&hash, |m| m.confirm_deadline = Some(deadline))?;
+            }
+            (hash, commitment_hex)
+        }
     };
-    store.insert(&hash, identity, &credential, rate_limit)?;
-    if delegated.is_some() {
-        let deadline = delegated_confirm_deadline(now_unix());
-        store.update_cache(&hash, |m| m.confirm_deadline = Some(deadline))?;
-    }
 
     let submit = match delegated {
         Some(d) => provider::allocation_request_async(
-            &delegated_request_args(
-                d,
-                &credential.identity_commitment,
-                rate_limit,
-                &registry.account,
-            ),
+            &delegated_request_args(d, &commitment_hex, rate_limit, &registry.account),
             delegated_submit_callback(
                 Arc::downgrade(&store),
                 hash.clone(),
@@ -405,7 +652,7 @@ pub(crate) fn register_scoped(
         ),
         None => backend.registry.register_async(
             registry,
-            &credential.identity_commitment,
+            &commitment_hex,
             rate_limit,
             funded_submit_callback(Arc::downgrade(&store), hash.clone()),
         ),
@@ -482,10 +729,17 @@ mod tests {
             rec.cache.failed_reason.as_deref(),
             Some("allocation_failed: p: credential already used: x")
         );
-        assert!(!lifecycle::take_discovery_miss("hr"));
+        assert_eq!(
+            lifecycle::take_allocation_outcome("hr"),
+            Some(AllocationNote {
+                code: FallbackCode::CredentialUsed,
+                retryable: false,
+                detail: None,
+            })
+        );
 
         seed("hm", "4b", "fd");
-        delegated_submit_callback(Arc::downgrade(&store), "hm".into(), account)(Ok(
+        delegated_submit_callback(Arc::downgrade(&store), "hm".into(), account.clone())(Ok(
             r#"{"kind":"no_provider","discovery":"none_advertising","error":"no allocator granted and none is configured"}"#
                 .to_string(),
         ));
@@ -495,10 +749,35 @@ mod tests {
             rec.cache.failed_reason.as_deref(),
             Some("allocation_failed: no allocator granted and none is configured")
         );
-        assert!(lifecycle::take_discovery_miss("hm"));
+        assert_eq!(
+            lifecycle::take_allocation_outcome("hm"),
+            Some(AllocationNote {
+                code: FallbackCode::NotFound,
+                retryable: true,
+                detail: None,
+            })
+        );
         assert!(
-            !lifecycle::take_discovery_miss("hm"),
+            lifecycle::take_allocation_outcome("hm").is_none(),
             "the note is taken once"
+        );
+
+        seed("ht", "4c", "fe");
+        delegated_submit_callback(Arc::downgrade(&store), "ht".into(), account)(Ok(
+            r#"{"kind":"unconfirmed","reason":"timeout","unconfirmed":true,"error":"p: protocolRequest: read failed: timeout (355000ms limit)"}"#
+                .to_string(),
+        ));
+        let rec = store.membership("ht").unwrap();
+        assert_eq!(rec.cache.state, MembershipState::Pending);
+        assert_eq!(
+            lifecycle::take_allocation_outcome("ht"),
+            Some(AllocationNote {
+                code: FallbackCode::Timeout,
+                retryable: true,
+                detail: Some(
+                    "p: protocolRequest: read failed: timeout (355000ms limit)".to_owned()
+                ),
+            })
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -684,10 +963,19 @@ mod tests {
         };
         assert_eq!(miss("none_advertising"), Some(DiscoveryMiss("e".into())));
         assert_eq!(miss("not_joined"), Some(DiscoveryMiss("e".into())));
-        assert_eq!(miss("unavailable"), Some(Failed("e".into())));
+        assert_eq!(
+            miss("unavailable"),
+            Some(Unavailable {
+                error: "e".into(),
+                retryable: false,
+            })
+        );
         assert_eq!(
             of(serde_json::json!({ "kind": "no_provider", "error": "A: dial failed" })),
-            Some(Failed("A: dial failed".into())),
+            Some(Unavailable {
+                error: "A: dial failed".into(),
+                retryable: true,
+            }),
             "found, and none reachable"
         );
         assert_eq!(
@@ -698,12 +986,44 @@ mod tests {
             Some(Failed("no allocator advertises R/peer-any".into()))
         );
         assert_eq!(
+            of(serde_json::json!({
+                "kind": "refused", "reason": "credential_used",
+                "error": "credential already used: x", "allocatorPeerId": "p",
+            })),
+            Some(CredentialUsed("credential already used: x".into()))
+        );
+        assert_eq!(
             of(serde_json::json!({ "kind": "not_submitted", "error": "discovery not joined" })),
             Some(Failed("discovery not joined".into()))
         );
         assert_eq!(
             of(serde_json::json!({ "kind": "unconfirmed", "unconfirmed": true, "error": "u" })),
-            Some(Unconfirmed("u".into()))
+            Some(Unconfirmed {
+                error: "u".into(),
+                timeout: false,
+            })
+        );
+        assert_eq!(
+            of(serde_json::json!({
+                "kind": "unconfirmed", "reason": "timeout", "unconfirmed": true,
+                "error": "A: protocolRequest: read failed: timeout",
+            })),
+            Some(Unconfirmed {
+                error: "A: protocolRequest: read failed: timeout".into(),
+                timeout: true,
+            })
+        );
+        assert_eq!(
+            of(serde_json::json!({
+                "kind": "failed",
+                "error": "A: protocolRequest: read failed: Failed to read LP from stream: timeout",
+            })),
+            Some(Unconfirmed {
+                error: "A: protocolRequest: read failed: Failed to read LP from stream: timeout"
+                    .into(),
+                timeout: true,
+            }),
+            "compat: older client 0.3.3 read timeout stays pending"
         );
         assert_eq!(
             of(serde_json::json!({ "kind": "auth_failed" })),
@@ -1166,5 +1486,331 @@ mod tests {
             flat(serde_json::json!([{ "key": "rate_limit", "value": "7" }])),
             None
         );
+    }
+
+    #[test]
+    fn funded_submit_callback_keeps_ambiguous_sequencer_errors_pending() {
+        let _serial = crate::lock(&TEST_GLOBAL_LOCK);
+        let dir =
+            std::env::temp_dir().join(format!("rln-funded-ambiguous-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (_imp, store) = imp_with_store(dir.clone());
+        store.unlock("pw").unwrap();
+        let registry = format!("logos:local:{}", "6e".repeat(32));
+
+        seed_membership(
+            &store,
+            "ha",
+            &registry,
+            &"48".repeat(32),
+            "",
+            &"f1".repeat(32),
+            MembershipState::Pending,
+            0,
+            100,
+        );
+        funded_submit_callback(Arc::downgrade(&store), "ha".into())(Ok(
+            r#"{"error":"send_failed: sequencer: the transaction was not accepted"}"#.to_string(),
+        ));
+        let rec = store.membership("ha").unwrap();
+        assert_eq!(rec.cache.state, MembershipState::Pending);
+        assert!(rec.cache.failed_reason.is_none());
+
+        seed_membership(
+            &store,
+            "hb",
+            &registry,
+            &"49".repeat(32),
+            "",
+            &"f2".repeat(32),
+            MembershipState::Pending,
+            0,
+            100,
+        );
+        funded_submit_callback(Arc::downgrade(&store), "hb".into())(Ok(
+            r#"{"error":"send_failed: would_revert: the transaction reverts when simulated"}"#
+                .to_string(),
+        ));
+        let rec = store.membership("hb").unwrap();
+        assert_eq!(rec.cache.state, MembershipState::Failed);
+        assert_eq!(rec.cache.retryable, Some(false));
+        assert!(rec
+            .cache
+            .failed_reason
+            .as_deref()
+            .is_some_and(|r| r.contains("would_revert")));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn transient_not_submitted_is_retryable_while_permanent_not_submitted_is_refused() {
+        let mut transient = serde_json::json!({
+            "kind": "not_submitted",
+            "error": "p: register_member refused: send_failed: sequencer: the transaction was not accepted",
+            "allocatorPeerId": "p",
+            "discovered": true,
+        });
+        assert_eq!(
+            AllocationFailure::of(&mut transient),
+            Some(AllocationFailure::Unavailable {
+                error: "p: register_member refused: send_failed: sequencer: the transaction was not accepted".to_owned(),
+                retryable: true,
+            })
+        );
+
+        for permanent_err in [
+            "p: register_member refused: registry_full: tree is full",
+            "p: register_member refused: insufficient_balance: payer holds 0",
+            "p: register_member refused: send_failed: would_revert: simulated revert",
+        ] {
+            let mut v = serde_json::json!({
+                "kind": "not_submitted",
+                "error": permanent_err,
+                "allocatorPeerId": "p",
+                "discovered": true,
+            });
+            assert_eq!(
+                AllocationFailure::of(&mut v),
+                Some(AllocationFailure::Failed(permanent_err.to_owned())),
+                "{permanent_err}"
+            );
+        }
+    }
+
+    #[test]
+    fn register_scoped_fails_closed_on_unknown_registry_bounds_without_inserting() {
+        use crate::provider::fake::{FakePayer, FakeTree};
+        use crate::provider::{Backend, ProviderMembership, RegisterCallback, Registry};
+
+        struct UnknownBoundsRegistry;
+
+        impl Registry for UnknownBoundsRegistry {
+            fn get_membership(
+                &self,
+                _: &registry_id::CanonicalRegistryId,
+                _: &str,
+            ) -> Result<Option<ProviderMembership>, ApiError> {
+                unreachable!("get_membership should not be called")
+            }
+
+            fn register_async(
+                &self,
+                _: &registry_id::CanonicalRegistryId,
+                _: &str,
+                _: u64,
+                _: RegisterCallback,
+            ) -> Result<(), ApiError> {
+                panic!("register_async must not be called when get_registry_bounds fails closed")
+            }
+
+            fn get_registry_bounds(
+                &self,
+                registry: &registry_id::CanonicalRegistryId,
+            ) -> Result<serde_json::Value, ApiError> {
+                Err(ApiError::new(
+                    ErrorKind::UnknownRegistry,
+                    format!("{}: unknown network", registry.canonical),
+                ))
+            }
+
+            fn check_registry(
+                &self,
+                _: &registry_id::CanonicalRegistryId,
+            ) -> Result<serde_json::Value, ApiError> {
+                unreachable!("check_registry should not be called")
+            }
+        }
+
+        let _serial = crate::lock(&TEST_GLOBAL_LOCK);
+        let dir = std::env::temp_dir().join(format!(
+            "rln-bounds-unknown-reg-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (imp, store) = imp_with_store(dir.clone());
+        assert!(imp
+            .unlock_keystore("pw".into())
+            .contains(r#""unlocked":true"#));
+
+        crate::test_support::install_backend(Backend {
+            tree: Box::leak(Box::new(FakeTree::default())),
+            registry: Box::leak(Box::new(UnknownBoundsRegistry)),
+            payer: Box::leak(Box::new(FakePayer::default())),
+        });
+
+        let registry = "fakens:local:unknown-reg";
+        let parsed = registry_id::parse(registry).unwrap();
+        let err = register_scoped(Ok(Arc::clone(&store)), &parsed, &"ef".repeat(32), 100, None)
+            .unwrap_err();
+        *crate::lock(&crate::test_support::INSTALLED_BACKEND) = None;
+
+        assert_eq!(err.kind, ErrorKind::UnknownRegistry);
+        assert!(
+            err.message.contains("unknown network"),
+            "got: {}",
+            err.message
+        );
+        assert!(
+            store.records_for(&parsed.canonical).is_empty(),
+            "fail-closed UnknownRegistry must not mint or insert a credential"
+        );
+
+        sealed_store::store::publish(None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unconfirmed_callback_clamps_delegated_confirm_deadline_to_confirmation_window() {
+        let _serial = crate::lock(&TEST_GLOBAL_LOCK);
+        let dir =
+            std::env::temp_dir().join(format!("rln-unconfirmed-clamp-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (_imp, store) = imp_with_store(dir.clone());
+        store.unlock("pw").unwrap();
+        let registry = format!("logos:local:{}", "70".repeat(32));
+        let account = "70".repeat(32);
+
+        // Early read_failed clamps the 810s delegated deadline down to now + 300s.
+        seed_membership(
+            &store,
+            "hc",
+            &registry,
+            &"51".repeat(32),
+            "",
+            &"e1".repeat(32),
+            MembershipState::Pending,
+            0,
+            100,
+        );
+        let before = now_unix();
+        let full_delegated = delegated_confirm_deadline(before);
+        store
+            .update_cache("hc", |m| m.confirm_deadline = Some(full_delegated))
+            .unwrap();
+        delegated_submit_callback(Arc::downgrade(&store), "hc".into(), account.clone())(Ok(
+            r#"{"kind":"unconfirmed","reason":"read_failed","unconfirmed":true,"error":"p: stream closed","allocatorPeerId":"p","discovered":true}"#
+                .to_string(),
+        ));
+        let after = now_unix();
+        let rec = store.membership("hc").unwrap();
+        assert_eq!(rec.cache.state, MembershipState::Pending);
+        let deadline = rec.cache.confirm_deadline.expect("deadline must be set");
+        assert!(
+            deadline >= before + lifecycle::CONFIRMATION_WINDOW_SECS
+                && deadline <= after + lifecycle::CONFIRMATION_WINDOW_SECS,
+            "expected clamped deadline ~now+300s, got {deadline} (before={before}, full={full_delegated})"
+        );
+        assert!(deadline < full_delegated);
+
+        // An already-tighter deadline must never be extended.
+        seed_membership(
+            &store,
+            "ht2",
+            &registry,
+            &"52".repeat(32),
+            "",
+            &"e2".repeat(32),
+            MembershipState::Pending,
+            0,
+            100,
+        );
+        let tight = before + 30;
+        store
+            .update_cache("ht2", |m| m.confirm_deadline = Some(tight))
+            .unwrap();
+        delegated_submit_callback(Arc::downgrade(&store), "ht2".into(), account)(Ok(
+            r#"{"kind":"unconfirmed","reason":"read_failed","unconfirmed":true,"error":"p: stream closed"}"#
+                .to_string(),
+        ));
+        assert_eq!(
+            store.membership("ht2").unwrap().cache.confirm_deadline,
+            Some(tight),
+            "clamping must never extend an already-tighter deadline"
+        );
+
+        sealed_store::store::publish(None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn funded_cap_parser_validates_bounds_and_fails_closed() {
+        assert_eq!(parse_funded_cap(None).unwrap(), DEFAULT_MAX_FUNDED_PER_REGISTRY);
+        assert_eq!(parse_funded_cap(Some("")).unwrap(), DEFAULT_MAX_FUNDED_PER_REGISTRY);
+        assert_eq!(parse_funded_cap(Some("  ")).unwrap(), DEFAULT_MAX_FUNDED_PER_REGISTRY);
+        assert_eq!(parse_funded_cap(Some("0")).unwrap(), 0);
+        assert_eq!(parse_funded_cap(Some("12")).unwrap(), 12);
+        assert_eq!(
+            parse_funded_cap(Some("1024")).unwrap(),
+            MAX_FUNDED_PER_REGISTRY_LIMIT
+        );
+        for bad in ["-1", "abc", "1025", "999999"] {
+            let err = parse_funded_cap(Some(bad)).unwrap_err();
+            assert_eq!(err.kind, ErrorKind::Permanent, "{bad}: {}", err.message);
+        }
+    }
+
+    #[test]
+    fn funded_registration_stops_at_live_cap_without_minting_or_spending() {
+        let _serial = crate::lock(&TEST_GLOBAL_LOCK);
+        let dir =
+            std::env::temp_dir().join(format!("rln-funded-cap-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (_imp, store) = imp_with_store(dir.clone());
+        store.unlock("pw").unwrap();
+
+        let registry_str = format!("logos:local:{}", "88".repeat(32));
+        let registry = registry_id::parse(&registry_str).unwrap();
+
+        // Seed DEFAULT_MAX_FUNDED_PER_REGISTRY live memberships on distinct scopes.
+        for i in 0..DEFAULT_MAX_FUNDED_PER_REGISTRY {
+            let byte = format!("{:02x}", 0x10 + i);
+            let scope = byte.repeat(32);
+            seed_membership(
+                &store,
+                &format!("cap{i}"),
+                &registry_str,
+                &byte.repeat(32),
+                &scope,
+                &format!("{:02x}", 0xa0 + i).repeat(32),
+                MembershipState::Active,
+                i as u64,
+                100,
+            );
+        }
+        let before_count = records_for_registry(&store, &registry).len();
+
+        // A funded registration on a fresh rln_identifier must be refused before
+        // minting a credential or touching the registry backend.
+        let fresh_scope = "ff".repeat(32);
+        let err = register_scoped(Ok(Arc::clone(&store)), &registry, &fresh_scope, 100, None)
+            .unwrap_err();
+        assert_eq!(err.kind, ErrorKind::Permanent, "got: {}", err.message);
+        assert!(
+            err.message.contains("funded_membership_cap_reached"),
+            "got: {}",
+            err.message
+        );
+        assert_eq!(
+            records_for_registry(&store, &registry).len(),
+            before_count,
+            "refused funded registration must not mint or store a new credential"
+        );
+
+        // Concurrent in-flight funded claim counts toward the cap and releases on drop.
+        {
+            let _c1 = FundedClaim::take(&registry_str, 0, Some("1")).unwrap();
+            let err = FundedClaim::take(&registry_str, 0, Some("1")).unwrap_err();
+            assert_eq!(err.kind, ErrorKind::Permanent);
+            assert!(err.message.contains("funded_membership_cap_reached"));
+        }
+        let _c2 = FundedClaim::take(&registry_str, 0, Some("1")).unwrap();
+
+        // Zero cap disallows funded registrations immediately.
+        let err = FundedClaim::take(&registry_str, 0, Some("0")).unwrap_err();
+        assert_eq!(err.kind, ErrorKind::Permanent);
+
+        sealed_store::store::publish(None);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

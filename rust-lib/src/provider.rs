@@ -55,7 +55,10 @@ fn await_reply<T: Send + 'static>(
             Err(provider_failure(method))
         }
         Err(_) => {
-            eprintln!("membership provider: {method}: reply channel timed out");
+            eprintln!(
+                "membership provider: {method}: reply channel timed out ({}s limit)",
+                (timeout + REPLY_MARGIN).as_secs()
+            );
             Err(provider_failure(method))
         }
     }
@@ -248,7 +251,7 @@ pub(crate) fn select_networks(tracked: &[String]) {
     }
 }
 
-pub(crate) const ALLOCATION_REQUEST_TIMEOUT: Duration = Duration::from_secs(340);
+pub(crate) const ALLOCATION_REQUEST_TIMEOUT: Duration = Duration::from_secs(510);
 
 fn allocation_client() -> &'static MembershipAllocationClientModuleClient {
     LazyLock::force(&ALLOCATION_CLIENT)

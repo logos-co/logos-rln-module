@@ -132,6 +132,16 @@ pub(crate) fn generate_proof_with(
         obj.insert("epoch_index".to_string(), epoch.into());
         obj.insert("membership_hash".to_string(), hash.into());
         obj.insert("proof_canonical".to_string(), rlp.canonical_hex().into());
+        obj.insert(
+            "reservation".to_string(),
+            serde_json::json!({
+                "registry_id": registry.canonical,
+                "rln_identifier": rln_id_hex,
+                "membership_hash": hash,
+                "epoch": epoch,
+                "message_id": message_id,
+            }),
+        );
     }
     Ok(out)
 }
@@ -321,6 +331,7 @@ pub(crate) fn validate_proof_with(
     let retain_floor = now_epoch.saturating_sub(gap);
     let view = match nullifier_log::record_verified(
         &registry.canonical,
+        size,
         expected_epoch,
         rlp.nullifier(),
         rlp.share_x(),
@@ -329,6 +340,7 @@ pub(crate) fn validate_proof_with(
     ) {
         nullifier_log::RecordOutcome::Fresh => views::VerdictReply::verdict("valid"),
         nullifier_log::RecordOutcome::Duplicate => views::VerdictReply::verdict("duplicate"),
+        nullifier_log::RecordOutcome::BelowFloor => views::VerdictReply::verdict("invalid"),
         nullifier_log::RecordOutcome::Collision { prior_x, prior_y } => {
             let recovered_secret = proof::recover_identity_secret_hex(
                 (prior_x, prior_y),
@@ -381,6 +393,67 @@ pub(crate) fn get_epoch_quota_impl(
         rate_limit,
         remaining,
     ))
+}
+
+pub(crate) fn release_message_id_impl(
+    store: Result<Arc<Store>, ApiError>,
+    registry_id_raw: &str,
+    rln_identifier_hex: &str,
+    epoch: i64,
+    message_id: i64,
+) -> Result<serde_json::Value, ApiError> {
+    let (registry, _, rln_id_hex) = parse_scope(registry_id_raw, rln_identifier_hex)?;
+    if epoch < 0 {
+        return Err(ApiError::new(
+            ErrorKind::InvalidArgument,
+            "epoch must be non-negative",
+        ));
+    }
+    if message_id < 0 {
+        return Err(ApiError::new(
+            ErrorKind::InvalidArgument,
+            "message_id must be non-negative",
+        ));
+    }
+    let epoch_u64 = epoch as u64;
+    let message_id_u64 = message_id as u64;
+    let (size, _gap) = epoch_params_for(&registry.canonical)?;
+    let now_epoch = rate_limit::current_epoch(now_unix(), size);
+    if epoch_u64 != now_epoch {
+        return Err(ApiError::new(
+            ErrorKind::InvalidArgument,
+            format!("release_message_id requires the current epoch ({now_epoch}), got {epoch_u64}"),
+        ));
+    }
+
+    let store = store?;
+    let records = records_for_registry(&store, &registry);
+    let candidates = scope_candidates(&records, &rln_id_hex);
+    let selected = select::select(
+        &candidates,
+        (&registry.canonical, &rln_id_hex),
+        &select::Selector::None,
+    )?;
+    let hash = selected.hash.as_str();
+    let record = store.membership(hash).ok_or_else(|| {
+        ApiError::new(ErrorKind::UnknownMembership, "selected membership vanished")
+    })?;
+    let rate_limit = record.cache.rate_limit.unwrap_or(0);
+    let remaining = store.release_message_id(
+        hash,
+        &rln_id_hex,
+        epoch_u64,
+        message_id_u64,
+        rate_limit,
+        size,
+    )?;
+    Ok(serde_json::json!({
+        "released": true,
+        "epoch_index": epoch_u64,
+        "message_id": message_id_u64,
+        "membership_hash": hash,
+        "remaining": remaining,
+    }))
 }
 
 pub(crate) fn get_registry_parameters_impl(
@@ -1525,6 +1598,224 @@ mod tests {
             100,
             "no message id is reserved"
         );
+
+        close_membership(&opened);
+    }
+
+    #[test]
+    fn validate_proof_returns_invalid_on_below_floor_after_widening_gap() {
+        let _serial = crate::lock(&TEST_GLOBAL_LOCK);
+        nullifier_log::reset_for_test();
+        start_impl(r#"{"epoch_size_sec": 600, "max_epoch_gap": 2}"#).unwrap();
+
+        let registry = format!("logos:local:{}", "ee".repeat(32));
+        let rln_id = [9u8; 32];
+        let rln_id_hex = registry_id::bytes_to_hex(&rln_id);
+        let now_epoch = rate_limit::current_epoch(now_unix(), epoch_size().unwrap());
+
+        let old_epoch = now_epoch - 2;
+        let old_sig = b"re-admitted-epoch-signal";
+        let old_proof = proof::generate_for_test(&[7u8; 32], old_sig, old_epoch, &rln_id);
+        roots::set_window_for_test(&registry, vec![old_proof.root()], now_unix());
+        let seeded = validate_proof_impl(
+            &registry,
+            &rln_id_hex,
+            &registry_id::bytes_to_hex(old_sig),
+            &(old_epoch * 600).to_string(),
+            &old_proof.to_json().to_string(),
+        )
+        .unwrap();
+        assert_eq!(seeded, serde_json::json!({ "verdict": "valid" }));
+
+        start_impl(r#"{"epoch_size_sec": 600, "max_epoch_gap": 1}"#).unwrap();
+        let cur_sig = b"current-epoch-signal";
+        let cur_proof = proof::generate_for_test(&[7u8; 32], cur_sig, now_epoch, &rln_id);
+        roots::set_window_for_test(&registry, vec![cur_proof.root()], now_unix());
+        let first = validate_proof_impl(
+            &registry,
+            &rln_id_hex,
+            &registry_id::bytes_to_hex(cur_sig),
+            &(now_epoch * 600).to_string(),
+            &cur_proof.to_json().to_string(),
+        )
+        .unwrap();
+        assert_eq!(first, serde_json::json!({ "verdict": "valid" }));
+
+        start_impl(r#"{"epoch_size_sec": 600, "max_epoch_gap": 2}"#).unwrap();
+        roots::set_window_for_test(&registry, vec![old_proof.root()], now_unix());
+
+        let out = validate_proof_impl(
+            &registry,
+            &rln_id_hex,
+            &registry_id::bytes_to_hex(old_sig),
+            &(old_epoch * 600).to_string(),
+            &old_proof.to_json().to_string(),
+        )
+        .unwrap();
+        assert_eq!(out, serde_json::json!({ "verdict": "invalid" }));
+
+        nullifier_log::reset_for_test();
+        start_impl(r#"{"epoch_size_sec": 600}"#).unwrap();
+    }
+
+    #[test]
+    fn release_message_id_reclaims_slot_updates_quota_and_enforces_invariants() {
+        let _serial = crate::lock(&TEST_GLOBAL_LOCK);
+        reset_config_for_test();
+        let registry = "fakens:local:release-id";
+        let now_ts = now_unix();
+        let epoch_before = rate_limit::current_epoch(now_ts, 600) as i64;
+        let err = release_message_id_impl(no_store(), registry, &"09".repeat(32), epoch_before, 0)
+            .unwrap_err();
+        assert_eq!(err.kind, ErrorKind::NotReady);
+
+        start_impl(r#"{"epoch_size_sec": 600}"#).unwrap();
+        let opened = open_membership("release-id", registry);
+        let root = le_root(1);
+        path_cache::set_rooted_path_for_test(
+            &opened.hash,
+            depth10_elements(&"00".repeat(32)),
+            vec![0u8; proof::RLN_TREE_DEPTH],
+            5,
+            root,
+        );
+        roots::set_window_for_test(registry, vec![root], now_unix());
+
+        let ts = now_unix().to_string();
+        let first = generate_proof_impl(
+            Ok(Arc::clone(&opened.store)),
+            registry,
+            &opened.rln_id_hex,
+            "aa",
+            &ts,
+        )
+        .expect("first proof");
+        let epoch = first["epoch_index"].as_u64().unwrap();
+        assert_eq!(first["message_id"].as_u64(), Some(0));
+        assert_eq!(
+            first["reservation"],
+            serde_json::json!({
+                "registry_id": registry,
+                "rln_identifier": opened.rln_id_hex,
+                "membership_hash": opened.hash,
+                "epoch": epoch,
+                "message_id": 0,
+            })
+        );
+
+        let signal_hash_hex = format!("01{}", "00".repeat(31));
+        let second = generate_proof_with(
+            Ok(Arc::clone(&opened.store)),
+            registry,
+            &opened.rln_id_hex,
+            SignalArg::Prehashed(&signal_hash_hex),
+            &ts,
+        )
+        .expect("second (prehashed) proof");
+        assert_eq!(second["message_id"].as_u64(), Some(1));
+        assert_eq!(second["reservation"]["message_id"].as_u64(), Some(1));
+
+        let quota = get_epoch_quota_impl(
+            Ok(Arc::clone(&opened.store)),
+            registry,
+            &opened.rln_id_hex,
+            &ts,
+        )
+        .unwrap();
+        assert_eq!(quota["remaining"].as_u64(), Some(98));
+
+        // Release message_id 0 -> quota increases from 98 to 99.
+        let rel = release_message_id_impl(
+            Ok(Arc::clone(&opened.store)),
+            registry,
+            &opened.rln_id_hex,
+            epoch as i64,
+            0,
+        )
+        .expect("release id 0");
+        assert_eq!(rel["released"], serde_json::json!(true));
+        assert_eq!(rel["epoch_index"].as_u64(), Some(epoch));
+        assert_eq!(rel["message_id"].as_u64(), Some(0));
+        assert_eq!(rel["remaining"].as_u64(), Some(99));
+
+        let quota_after = get_epoch_quota_impl(
+            Ok(Arc::clone(&opened.store)),
+            registry,
+            &opened.rln_id_hex,
+            &ts,
+        )
+        .unwrap();
+        assert_eq!(quota_after["remaining"].as_u64(), Some(99));
+
+        // Double release must fail.
+        let dup = release_message_id_impl(
+            Ok(Arc::clone(&opened.store)),
+            registry,
+            &opened.rln_id_hex,
+            epoch as i64,
+            0,
+        )
+        .unwrap_err();
+        assert_eq!(dup.kind, ErrorKind::InvalidArgument);
+        assert!(dup.message.contains("already released"), "{}", dup.message);
+
+        // Unallocated message_id must fail.
+        let unalloc = release_message_id_impl(
+            Ok(Arc::clone(&opened.store)),
+            registry,
+            &opened.rln_id_hex,
+            epoch as i64,
+            2,
+        )
+        .unwrap_err();
+        assert_eq!(unalloc.kind, ErrorKind::InvalidArgument);
+        assert!(unalloc.message.contains("not allocated"), "{}", unalloc.message);
+
+        // Wrong / stale / future / negative epochs and negative message_id must fail.
+        for (bad_epoch, bad_id) in [
+            (epoch as i64 - 1, 1),
+            (epoch as i64 + 1, 1),
+            (-1, 1),
+            (epoch as i64, -1),
+        ] {
+            let err = release_message_id_impl(
+                Ok(Arc::clone(&opened.store)),
+                registry,
+                &opened.rln_id_hex,
+                bad_epoch,
+                bad_id,
+            )
+            .unwrap_err();
+            assert_eq!(err.kind, ErrorKind::InvalidArgument);
+        }
+
+        // Next generate_proof reuses reclaimed message_id 0, then allocates fresh 2.
+        let third = generate_proof_impl(
+            Ok(Arc::clone(&opened.store)),
+            registry,
+            &opened.rln_id_hex,
+            "bb",
+            &ts,
+        )
+        .expect("reused proof");
+        assert_eq!(third["message_id"].as_u64(), Some(0));
+        let fourth = generate_proof_impl(
+            Ok(Arc::clone(&opened.store)),
+            registry,
+            &opened.rln_id_hex,
+            "cc",
+            &ts,
+        )
+        .expect("fresh proof");
+        assert_eq!(fourth["message_id"].as_u64(), Some(2));
+        let quota_final = get_epoch_quota_impl(
+            Ok(Arc::clone(&opened.store)),
+            registry,
+            &opened.rln_id_hex,
+            &ts,
+        )
+        .unwrap();
+        assert_eq!(quota_final["remaining"].as_u64(), Some(97));
 
         close_membership(&opened);
     }

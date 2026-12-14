@@ -41,7 +41,7 @@
 ; Events are a third channel, pushed over the lp event stream rather than
 ; returned from a call — see the events section below.
 module rln_module {
-  version "0.20.0"
+  version "0.20.3"
   description "RLN Membership Management Module"
   category "blockchain"
   depends [rln_lez_module, membership_allocation_client_module]
@@ -128,7 +128,10 @@ module rln_module {
 
   ; Open (create-if-absent) the keystore at the instance persistence path
   ; and hold the session password in memory (needed to seal credentials on
-  ; register and unseal them on generate_proof). {"membership_count":N,
+  ; register and unseal them on generate_proof). First unlock on an
+  ; unprovisioned directory provisions the header (trust-on-first-use);
+  ; subsequent unlocks always verify against the stored constant-time
+  ; verifier, even with 0 credentials. {"membership_count":N,
   ; "unlocked":true}; bad_password when the password fails the keystore's
   ; constant-time verifier. Reads (get_memberships, get_membership_state)
   ; work without unlocking — the identity and counter metadata is
@@ -223,15 +226,20 @@ module rln_module {
   ; The provisioning object, on get_membership_state and here: {"step":
   ; "delegating"|"waiting_for_wallet"|"awaiting_funding"|"registering"|
   ; "done"|"refused", "detail":<human sentence, omitted when empty>,
+  ; "fallback_code"?: "not_found"|"unavailable"|"timeout"|"credential_used"|
+  ; "refused" (since 0.20.1, machine-readable reason alongside
+  ; fallback_reason),
   ; "fallback_reason"?:<why the registry's allocator did not deliver, on
   ; every step of the funded fallback that follows it>} and, on
   ; awaiting_funding only, the numbers behind the sentence as decimal
-  ; strings: "payer" (hex64 account to fund), "required" (price + fee
-  ; reserve), "price", "fee_reserve", and "balance" once the first balance
-  ; read happened. A UI renders "send <required> to <payer>" — or hands the
-  ; pair to a wallet app — from the fields, never from the sentence. The
-  ; registry's allocator (start()'s "allocator", or since 0.17.0 the default
-  ; for a registry no start() named) is asked first here too.
+  ; strings: "payer" (hex64 account to fund), "payer_public_key"? (since
+  ; 0.20.1, hex66 initial key from wallet_status when present), "required"
+  ; (price + fee reserve), "price", "fee_reserve", and "balance" once the
+  ; first balance read happened. A UI renders "send <required> to <payer>"
+  ; — or hands the pair to a wallet app — from the fields, never from the
+  ; sentence. The registry's allocator (start()'s "allocator", or since
+  ; 0.17.0 the default for a registry no start() named) is asked first here
+  ; too.
   method ensure_membership(registry_id: tstr, options_json: tstr) -> tstr
 
   ; Spec get_membership_state(scope). Resolves the record answering the
@@ -405,6 +413,20 @@ module rln_module {
   ; be tested before committing to it).
   method get_epoch_quota(registry_id: tstr, rln_identifier_hex: tstr, timestamp: tstr) -> result
 
+  ; Release an unused message_id reserved by generate_proof /
+  ; generate_proof_prehashed (for example, a cancelled send, failed first
+  ; dial, or discarded precomputed cover packet) so the next proof in the
+  ; same epoch can reuse it. Only the current epoch is accepted; the id must
+  ; have been allocated for this scope/epoch and not already released.
+  ; Reclaimed ids live in memory only, so a crash or restart still keeps the
+  ; persisted high-water mark and never reissues a previously handed-out id.
+  ; Reply: {"released":true,"epoch_index":N,"message_id":N,
+  ; "membership_hash":str,"remaining":N}. Errors: not_ready (before start),
+  ; invalid_argument (wrong/stale epoch, negative args, unallocated id, or
+  ; already released), unknown_membership, ambiguous_selection, permanent
+  ; (below prune_floor or epoch_size_sec mismatch).
+  method release_message_id(registry_id: tstr, rln_identifier_hex: tstr, epoch: int, message_id: int) -> result
+
   ; Registry parameters read (spec's optional extension): the
   ; registry-declared parameters that bound registration, plus the module's
   ; configured epoch window — {"epoch_size_sec","max_epoch_gap","max_rate_limit",
@@ -458,9 +480,9 @@ module rln_module {
   ; ("existing") OMITS the field entirely: the live secret is not
   ; re-released on every call. Errors: keychain_unavailable (no stored
   ; secret while the keystore is already PROVISIONED — a USER-owned store,
-  ; whether or not it holds credentials yet; it never invents a secret
-  ; over one, and unlocking an empty provisioned store would rekey the
-  ; user's password away; or the secret FILE is present but unreadable,
+  ; whether or not it holds credentials yet; it is already bound to the
+  ; user's verifier and auto-unlock never invents a secret over one; or the
+  ; secret FILE is present but unreadable,
   ; which blocks self-provisioning rather than overwriting it, the reason
   ; named in the message; or auto-unlock is disabled by the env var),
   ; bad_password (stored secret fails the keystore verifier — manual-era

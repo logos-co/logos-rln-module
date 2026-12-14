@@ -115,11 +115,15 @@ pub(crate) struct ProvisioningView {
     #[serde(skip_serializing_if = "str::is_empty")]
     detail: String,
     #[serde(skip_serializing_if = "Option::is_none")]
+    fallback_code: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     fallback_reason: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     fee_reserve: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     payer: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    payer_public_key: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     price: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -132,17 +136,29 @@ impl ProvisioningView {
         ProvisioningView {
             balance: None,
             detail,
+            fallback_code: None,
             fallback_reason: None,
             fee_reserve: None,
             payer: None,
+            payer_public_key: None,
             price: None,
             required: None,
             step,
         }
     }
 
+    pub(crate) fn with_fallback_code(mut self, code: Option<&'static str>) -> Self {
+        self.fallback_code = code;
+        self
+    }
+
     pub(crate) fn with_fallback_reason(mut self, reason: Option<String>) -> Self {
         self.fallback_reason = reason;
+        self
+    }
+
+    pub(crate) fn with_payer_public_key(mut self, key: Option<String>) -> Self {
+        self.payer_public_key = key;
         self
     }
 
@@ -399,6 +415,19 @@ mod provisioning_view_tests {
             "u128 travels as a string"
         );
         assert!(json.get("detail").is_none(), "empty detail is omitted");
+
+        let with_extras = ProvisioningView::new("awaiting_funding", String::new())
+            .with_fallback_code(Some("timeout"))
+            .with_fallback_reason(Some("allocator timed out".into()))
+            .with_funding(&payer, 100, 10, 90, Some(0))
+            .with_payer_public_key(Some("02".to_owned() + &"cd".repeat(32)));
+        assert_eq!(
+            serde_json::to_string(&with_extras).unwrap(),
+            format!(
+                r#"{{"balance":"0","fallback_code":"timeout","fallback_reason":"allocator timed out","fee_reserve":"90","payer":"{payer}","payer_public_key":"02{}","price":"10","required":"100","step":"awaiting_funding"}}"#,
+                "cd".repeat(32)
+            )
+        );
     }
 }
 

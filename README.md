@@ -157,10 +157,10 @@ budgets, option keys — is [`docs/wire-binding.md`](docs/wire-binding.md).
   An unlocked keystore is required to `register` a fresh scope (seals the
   freshly generated credential) and to `generate_proof` (unseals it
   in-module for the witness); a live-scope re-register short-circuits and
-  works locked. With zero stored credentials any password unlocks and
-  becomes the store password — re-provisioning the header — until the
-  first insert freezes the stored verifier; from then on unlock is exactly
-  one Argon2id run checked in constant time, independent of entry count.
+  works locked. The first unlock on an unprovisioned directory provisions the
+  header (trust-on-first-use) and freezes the stored verifier; from then on
+  (even with zero credentials) unlock is exactly one Argon2id run checked
+  in constant time against that verifier, independent of entry count.
   **Custody default is module-owned (full-lazy)**: at init the module
   resumes or self-provisions its own random password
   (`rln_autounlock.secret`, 0600, in the store dir — see

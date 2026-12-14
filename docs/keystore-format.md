@@ -12,7 +12,7 @@ All files live in `<instance_persistence_path>/`, mode 0600.
 
 | File | Trust class | Durability |
 |---|---|---|
-| `rln_sealed.json` | encrypted + AEAD-authenticated: header (KDF params, salt, verifier, store_uuid) and, per membership, a plaintext identity block + the XChaCha20-Poly1305-sealed credential | fsync ordering; rewritten only on insert and empty-store provisioning |
+| `rln_sealed.json` | encrypted + AEAD-authenticated: header (KDF params, salt, verifier, store_uuid) and, per membership, a plaintext identity block + the XChaCha20-Poly1305-sealed credential | fsync ordering; rewritten only on insert and first-unlock provisioning |
 | `rln_allocations.json` | plaintext but authenticated: per-membership counter sections (allocations, epoch_size_sec, prune_floor) each with an HMAC, plus a root MAC over the section MACs | fsync ordering; one small rewrite per reservation, completed **before** the slot is returned |
 | `rln_cache.json` | plaintext, unauthenticated, poller-owned: registry-derived state the poller re-heals (state, leaf_index, rate_limit, failure fields, first_active_at) | rename-atomic only, no fsync — loss is always recoverable from the registry |
 | `rln_keystore.lock` | advisory OS lock sentinel; the name is shared with the ≥0.5.0 formats so those binaries and this one cannot run concurrently in one directory — never rename it | — |
@@ -48,9 +48,10 @@ on filesystems that report fsync unsupported, loudly.
    census** (membership-hash recomputation, parse caps) refuses with
    `internal` + restore guidance before any key derivation — a vacuous
    password match must never adopt a password.
-2. One KDF run. An empty store (re-)provisions the header with the offered
-   password (trust-on-first-use, recorded durably; the store_uuid is kept
-   across re-provisioning) — the first insert freezes the verifier.
+2. One KDF run. Only a never-provisioned store (`rln_sealed.json` absent)
+   provisions the header with the offered password (trust-on-first-use,
+   recorded durably); subsequent unlocks always verify against the stored
+   verifier even when the store holds 0 credentials.
 3. Verifier check, constant-time → `bad_password` on mismatch.
 4. Keyed pass, only after the verifier passes: every credential is
    AEAD-opened (failure → that membership quarantined), every section MAC
@@ -91,3 +92,15 @@ aborting the process.
 - `rln_cache.json` is deliberately loose: a crash can lose cache updates
   recorded microseconds earlier (including a submit-failure reason). State
   is re-healed from the registry; only forensics for that window are lost.
+
+## Epoch binding & migration
+
+Each membership's allocation section binds `epoch_size_sec` on its first proof
+reservation so a later config change cannot alter epoch math or allow nullifier
+replay across mismatched epoch buckets. `start()` refuses changing
+`epoch_size_sec` for any registry that still holds a live bound membership
+(both for object overrides and bare-string entries, in-process and after a
+restart). If a network preset ever changes `epoch_size_sec` for an existing
+registry, either wait for the bound membership to expire/be erased or move the
+keystore directory aside so the node provisions a fresh identity under the new
+epoch size.
