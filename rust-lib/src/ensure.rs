@@ -2944,6 +2944,8 @@ mod tests {
                         .push(args["identityCommitment"].as_str().unwrap().to_owned());
                     Ok(serde_json::json!({
                         "kind": "not_submitted",
+                        "certainty": "not_submitted",
+                        "retryable": true,
                         "error": "p: register_member refused: send_failed: sequencer: the transaction was not accepted",
                         "allocatorPeerId": "p",
                         "discovered": true,

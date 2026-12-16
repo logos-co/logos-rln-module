@@ -104,19 +104,6 @@ enum AllocationFailure {
     Failed(String),
 }
 
-fn is_transient_not_submitted(error: &str) -> bool {
-    let lower = error.to_lowercase();
-    [
-        "send_failed: sequencer:",
-        "send_failed: chain time unavailable",
-        "send_failed: no reply from the wallet",
-        "register_member: empty reply",
-        "object_unavailable",
-    ]
-    .iter()
-    .any(|needle| lower.contains(needle))
-}
-
 impl AllocationFailure {
     fn of(reply: &mut serde_json::Value) -> Option<Self> {
         reply.get("kind")?;
@@ -132,34 +119,30 @@ impl AllocationFailure {
         };
         let discovery = reply.get("discovery").and_then(serde_json::Value::as_str);
         let reason = reply.get("reason").and_then(serde_json::Value::as_str);
-        let lower = error.to_lowercase();
-        let is_timeout =
-            reason == Some("timeout") || lower.contains("timeout") || lower.contains("timed out");
-        Some(match (kind, discovery, reason) {
-            ("unconfirmed", _, _) => Self::Unconfirmed {
+        let certainty = reply.get("certainty").and_then(serde_json::Value::as_str);
+        let retryable = reply.get("retryable").and_then(serde_json::Value::as_bool);
+        let is_timeout = reason == Some("timeout");
+        Some(match (kind, certainty, retryable, discovery, reason) {
+            ("unconfirmed", _, _, _, _) | (_, Some("unknown"), _, _, _) => Self::Unconfirmed {
                 error,
                 timeout: is_timeout,
             },
-            ("no_provider", Some("not_joined" | "none_advertising"), _) => {
+            ("no_provider", _, _, Some("not_joined" | "none_advertising"), _) => {
                 Self::DiscoveryMiss(error)
             }
-            ("no_provider", Some("unavailable"), _) => Self::Unavailable {
+            ("no_provider", _, _, Some("unavailable"), _) => Self::Unavailable {
                 error,
                 retryable: false,
             },
-            ("no_provider", None, _) => Self::Unavailable {
+            ("no_provider", _, _, None, _) => Self::Unavailable {
+                error,
+                retryable: retryable.unwrap_or(true),
+            },
+            ("not_submitted", _, Some(true), _, _) => Self::Unavailable {
                 error,
                 retryable: true,
             },
-            ("not_submitted", _, _) if is_transient_not_submitted(&error) => Self::Unavailable {
-                error,
-                retryable: true,
-            },
-            ("refused", _, Some("credential_used")) => Self::CredentialUsed(error),
-            ("failed", _, _) if is_timeout => Self::Unconfirmed {
-                error,
-                timeout: true,
-            },
+            ("refused", _, _, _, Some("credential_used")) => Self::CredentialUsed(error),
             _ => Self::Failed(error),
         })
     }
@@ -180,14 +163,13 @@ pub(crate) fn register_refusal(reply: &str) -> Option<String> {
         .map(str::to_owned)
 }
 
-fn is_ambiguous_send_refusal(reply: &str, why: &str) -> bool {
-    let explicit = serde_json::from_str::<serde_json::Value>(reply)
+fn is_ambiguous_send_refusal(reply: &str) -> bool {
+    serde_json::from_str::<serde_json::Value>(reply)
         .ok()
-        .and_then(|v| v.get("unconfirmed").and_then(serde_json::Value::as_bool))
-        == Some(true);
-    explicit
-        || why.starts_with("send_failed: sequencer:")
-        || why == "send_failed: no tx_hash in the send reply"
+        .is_some_and(|v| {
+            v.get("certainty").and_then(serde_json::Value::as_str) == Some("unknown")
+                || v.get("unconfirmed").and_then(serde_json::Value::as_bool) == Some(true)
+        })
 }
 
 pub(crate) fn funded_submit_callback(
@@ -198,7 +180,7 @@ pub(crate) fn funded_submit_callback(
         let update = match store.upgrade() {
             Some(store) => store.update_cache(&hash, |m| match result {
                 Ok(reply) => match register_refusal(&reply) {
-                    Some(why) if is_ambiguous_send_refusal(&reply, &why) => {
+                    Some(why) if is_ambiguous_send_refusal(&reply) => {
                         eprintln!(
                             "membership register callback (unconfirmed): {why}; {hash} stays \
                              pending until the registry shows it or its confirmation window ends"
@@ -1112,12 +1094,10 @@ mod tests {
                 "kind": "failed",
                 "error": "A: protocolRequest: read failed: Failed to read LP from stream: timeout",
             })),
-            Some(Unconfirmed {
-                error: "A: protocolRequest: read failed: Failed to read LP from stream: timeout"
-                    .into(),
-                timeout: true,
-            }),
-            "compat: older client 0.3.3 read timeout stays pending"
+            Some(Failed(
+                "A: protocolRequest: read failed: Failed to read LP from stream: timeout".into()
+            )),
+            "classification reads structured fields, not free-form error text"
         );
         assert_eq!(
             of(serde_json::json!({ "kind": "auth_failed" })),
@@ -1604,7 +1584,7 @@ mod tests {
             100,
         );
         funded_submit_callback(Arc::downgrade(&store), "ha".into())(Ok(
-            r#"{"error":"send_failed: sequencer: the transaction was not accepted"}"#.to_string(),
+            r#"{"error":"send_failed: sequencer: the transaction was not accepted","code":"sequencer_network_error","certainty":"unknown","retryable":true,"unconfirmed":true}"#.to_string(),
         ));
         let rec = store.membership("ha").unwrap();
         assert_eq!(rec.cache.state, MembershipState::Pending);
@@ -1622,7 +1602,7 @@ mod tests {
             100,
         );
         funded_submit_callback(Arc::downgrade(&store), "hb".into())(Ok(
-            r#"{"error":"send_failed: would_revert: the transaction reverts when simulated"}"#
+            r#"{"error":"send_failed: would_revert: the transaction reverts when simulated","code":"would_revert","certainty":"not_submitted","retryable":false}"#
                 .to_string(),
         ));
         let rec = store.membership("hb").unwrap();
@@ -1638,38 +1618,71 @@ mod tests {
     }
 
     #[test]
-    fn transient_not_submitted_is_retryable_while_permanent_not_submitted_is_refused() {
+    fn allocation_failure_handles_all_four_certainty_x_retryability_quadrants() {
+        // 1. (DefinitelyNotSubmitted, Transient) -> Unavailable { retryable: true }
         let mut transient = serde_json::json!({
             "kind": "not_submitted",
-            "error": "p: register_member refused: send_failed: sequencer: the transaction was not accepted",
+            "certainty": "not_submitted",
+            "retryable": true,
+            "error": "p: allocator busy",
             "allocatorPeerId": "p",
             "discovered": true,
         });
         assert_eq!(
             AllocationFailure::of(&mut transient),
             Some(AllocationFailure::Unavailable {
-                error: "p: register_member refused: send_failed: sequencer: the transaction was not accepted".to_owned(),
+                error: "p: allocator busy".to_owned(),
                 retryable: true,
             })
         );
 
-        for permanent_err in [
-            "p: register_member refused: registry_full: tree is full",
-            "p: register_member refused: insufficient_balance: payer holds 0",
-            "p: register_member refused: send_failed: would_revert: simulated revert",
-        ] {
-            let mut v = serde_json::json!({
-                "kind": "not_submitted",
-                "error": permanent_err,
-                "allocatorPeerId": "p",
-                "discovered": true,
-            });
-            assert_eq!(
-                AllocationFailure::of(&mut v),
-                Some(AllocationFailure::Failed(permanent_err.to_owned())),
-                "{permanent_err}"
-            );
-        }
+        // 2. (DefinitelyNotSubmitted, Permanent) -> Failed (terminal)
+        let mut permanent = serde_json::json!({
+            "kind": "not_submitted",
+            "certainty": "not_submitted",
+            "retryable": false,
+            "error": "p: register_member refused: send_failed: would_revert: simulated revert",
+            "allocatorPeerId": "p",
+            "discovered": true,
+        });
+        assert_eq!(
+            AllocationFailure::of(&mut permanent),
+            Some(AllocationFailure::Failed(
+                "p: register_member refused: send_failed: would_revert: simulated revert"
+                    .to_owned()
+            ))
+        );
+
+        // 3. (OutcomeUnknown, Transient) -> Unconfirmed
+        let mut unknown_transient = serde_json::json!({
+            "kind": "unconfirmed",
+            "certainty": "unknown",
+            "retryable": true,
+            "reason": "timeout",
+            "error": "p: read timed out",
+        });
+        assert_eq!(
+            AllocationFailure::of(&mut unknown_transient),
+            Some(AllocationFailure::Unconfirmed {
+                error: "p: read timed out".to_owned(),
+                timeout: true,
+            })
+        );
+
+        // 4. (OutcomeUnknown, Permanent) -> still Unconfirmed (keep pending, never release)
+        let mut unknown_permanent = serde_json::json!({
+            "kind": "unconfirmed",
+            "certainty": "unknown",
+            "retryable": false,
+            "error": "p: outcome unknown",
+        });
+        assert_eq!(
+            AllocationFailure::of(&mut unknown_permanent),
+            Some(AllocationFailure::Unconfirmed {
+                error: "p: outcome unknown".to_owned(),
+                timeout: false,
+            })
+        );
     }
 
     #[test]
