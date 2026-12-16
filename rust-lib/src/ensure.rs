@@ -483,8 +483,7 @@ impl RegistryMachine {
         };
         match pending {
             PendingConfirm::Funded { started } => {
-                if !pending_membership_present(&self.registry)
-                    || started.elapsed() >= CONFIRM_HOLD
+                if !pending_membership_present(&self.registry) || started.elapsed() >= CONFIRM_HOLD
                 {
                     self.finish(MachineState::Active);
                     return true;
@@ -548,12 +547,7 @@ impl RegistryMachine {
                             None
                         };
                         let from_retry = *from_retry;
-                        self.fallback_from_delegated(
-                            FallbackCode::Timeout,
-                            why,
-                            retry,
-                            from_retry,
-                        );
+                        self.fallback_from_delegated(FallbackCode::Timeout, why, retry, from_retry);
                         true
                     }
                     Some(r) => {
@@ -602,12 +596,7 @@ impl RegistryMachine {
                             None
                         };
                         let from_retry = *from_retry;
-                        self.fallback_from_delegated(
-                            FallbackCode::Timeout,
-                            why,
-                            retry,
-                            from_retry,
-                        );
+                        self.fallback_from_delegated(FallbackCode::Timeout, why, retry, from_retry);
                         true
                     }
                 }
@@ -755,8 +744,7 @@ impl FundingQueue {
                     }
                     Some("pending") if elapsed >= WALLET_WAIT_NOTICE && !self.wallet_noticed => {
                         self.wallet_noticed = true;
-                        let detail =
-                            status.get("detail").and_then(|x| x.as_str()).unwrap_or("");
+                        let detail = status.get("detail").and_then(|x| x.as_str()).unwrap_or("");
                         for m in machines.iter_mut() {
                             if matches!(m.state, MachineState::AwaitingFunding(_)) {
                                 eprintln!(
@@ -985,7 +973,9 @@ fn drive_machines(mut machines: Vec<RegistryMachine>, mine: u64) {
                 MachineState::PendingConfirmation(_) => {
                     let _ = m.step_pending_confirmation();
                 }
-                MachineState::AwaitingFunding(_) | MachineState::Active | MachineState::Terminal => {}
+                MachineState::AwaitingFunding(_)
+                | MachineState::Active
+                | MachineState::Terminal => {}
             }
         }
         machines.retain(|m| !m.is_done());
@@ -1012,7 +1002,11 @@ fn drive_machines(mut machines: Vec<RegistryMachine>, mine: u64) {
             };
             if live_or_adopted(&m.registry) {
                 clear_fallback(&m.registry.canonical);
-                record(&m.registry.canonical, Step::Done, "membership already present");
+                record(
+                    &m.registry.canonical,
+                    Step::Done,
+                    "membership already present",
+                );
                 m.finish(MachineState::Active);
                 progressed = true;
                 continue;
@@ -1255,7 +1249,11 @@ fn ask_again(
 ) -> AskAgain {
     if live_or_adopted(registry) {
         clear_fallback(&registry.canonical);
-        record(&registry.canonical, Step::Done, "membership already present");
+        record(
+            &registry.canonical,
+            Step::Done,
+            "membership already present",
+        );
         return AskAgain::Done;
     }
     let Some(a) = retry.as_ref().cloned() else {
@@ -1296,9 +1294,7 @@ fn ask_again(
         }) => Err(format!("discovery not joined ({peers} peers)")),
         Ok(DiscoverReply::Listed {
             candidates, peers, ..
-        }) if candidates.is_empty() => {
-            Err(format!("discovery: no allocator yet ({peers} peers)"))
-        }
+        }) if candidates.is_empty() => Err(format!("discovery: no allocator yet ({peers} peers)")),
         Ok(DiscoverReply::Listed { candidates, .. }) => Ok(candidates),
     };
     let found = match found {
@@ -1470,7 +1466,11 @@ fn submit_funded_machine(m: &mut RegistryMachine, mine: u64) {
     }
     if live_or_adopted(&m.registry) {
         clear_fallback(&m.registry.canonical);
-        record(&m.registry.canonical, Step::Done, "membership already present");
+        record(
+            &m.registry.canonical,
+            Step::Done,
+            "membership already present",
+        );
         m.finish(MachineState::Active);
         return;
     }
@@ -2496,9 +2496,8 @@ mod tests {
         );
         store
             .update_cache("h-old", |m| {
-                m.failed_reason = Some(
-                    "allocation_failed: p: protocolRequest: read failed: timeout".to_owned(),
-                );
+                m.failed_reason =
+                    Some("allocation_failed: p: protocolRequest: read failed: timeout".to_owned());
             })
             .unwrap();
         crate::test_support::install_backend(fake::backend(
@@ -2516,8 +2515,8 @@ mod tests {
             Err(ApiError::internal("must not dial allocator"))
         }));
 
-        let alloc = DelegatedOptions::from_allocator_block(Some(&serde_json::json!({})), "x")
-            .unwrap();
+        let alloc =
+            DelegatedOptions::from_allocator_block(Some(&serde_json::json!({})), "x").unwrap();
         ensure::run_with(
             vec![ensure::Provision {
                 registry: registry.clone(),
@@ -2578,7 +2577,8 @@ mod tests {
                 ("request", _) => {
                     crate::lock(&seen)
                         .push(args["identityCommitment"].as_str().unwrap().to_owned());
-                    *crate::lock(&saw_code) = ensure::progress(registry).and_then(|p| p.fallback_code);
+                    *crate::lock(&saw_code) =
+                        ensure::progress(registry).and_then(|p| p.fallback_code);
                     granted(args)
                 }
                 _ => listed(1),
@@ -2652,8 +2652,8 @@ mod tests {
             }
         }));
 
-        let alloc = DelegatedOptions::from_allocator_block(Some(&serde_json::json!({})), "x")
-            .unwrap();
+        let alloc =
+            DelegatedOptions::from_allocator_block(Some(&serde_json::json!({})), "x").unwrap();
         ensure::run_with(
             vec![
                 ensure::Provision {
@@ -2726,8 +2726,7 @@ mod tests {
                     ));
                 }
                 if let Some(p) = ensure::progress(&self.canonical) {
-                    *crate::lock(&self.saw_waiting) =
-                        Some((p.step, p.detail, p.funding.is_some()));
+                    *crate::lock(&self.saw_waiting) = Some((p.step, p.detail, p.funding.is_some()));
                 }
                 Ok(serde_json::json!({
                     "price_per_unit": "1",
@@ -2807,17 +2806,26 @@ mod tests {
             ticket,
         );
 
-        assert_eq!(calls.load(Ordering::SeqCst), 2, "must retry after transient bounds failure");
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            2,
+            "must retry after transient bounds failure"
+        );
         let mid = crate::lock(&saw_waiting)
             .clone()
             .expect("progress recorded before retry");
         assert_eq!(mid.0, Step::AwaitingFunding);
         assert!(mid.1.contains("waiting for registry bounds"), "{}", mid.1);
-        assert!(!mid.2, "funding snapshot not populated until price is known");
+        assert!(
+            !mid.2,
+            "funding snapshot not populated until price is known"
+        );
 
         let final_step = ensure::progress(&registry).expect("final progress recorded");
         assert_eq!(final_step.step, Step::AwaitingFunding);
-        let funding = final_step.funding.expect("funding populated once bounds recover");
+        let funding = final_step
+            .funding
+            .expect("funding populated once bounds recover");
         assert_eq!(funding.price, 100);
         assert_eq!(funding.payer, "fake");
         assert_eq!(funding.payer_public_key.as_deref(), Some("00aa"));
@@ -2879,8 +2887,7 @@ mod tests {
 
         let _serial = crate::lock(&TEST_GLOBAL_LOCK);
         crate::worker::reset_for_test();
-        let dir =
-            std::env::temp_dir().join(format!("rln-perm-bounds-test-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("rln-perm-bounds-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let (imp, _store) = imp_with_store(dir.clone());
         assert!(imp
@@ -2946,7 +2953,8 @@ mod tests {
                 ("request", _) => {
                     crate::lock(&seen)
                         .push(args["identityCommitment"].as_str().unwrap().to_owned());
-                    *crate::lock(&saw_code) = ensure::progress(registry).and_then(|p| p.fallback_code);
+                    *crate::lock(&saw_code) =
+                        ensure::progress(registry).and_then(|p| p.fallback_code);
                     granted(args)
                 }
                 _ => listed(1),
@@ -2975,7 +2983,10 @@ mod tests {
         for attempt in 0..=12 {
             let d = bounds_retry_backoff(attempt);
             assert!(d >= prev, "attempt {attempt}: {d:?} < {prev:?}");
-            assert!(d <= Duration::from_secs(30), "attempt {attempt}: {d:?} > 30s");
+            assert!(
+                d <= Duration::from_secs(30),
+                "attempt {attempt}: {d:?} > 30s"
+            );
             prev = d;
         }
         assert_eq!(bounds_retry_backoff(0), Duration::ZERO);
@@ -3086,9 +3097,7 @@ mod tests {
         let relay = registry_id::parse("fakens:local:sm-relay")
             .unwrap()
             .canonical;
-        let mix = registry_id::parse("fakens:local:sm-mix")
-            .unwrap()
-            .canonical;
+        let mix = registry_id::parse("fakens:local:sm-mix").unwrap().canonical;
         let relay_bounds_calls = Arc::new(AtomicUsize::new(0));
         let mix_activated_at = Arc::new(Mutex::new(None::<usize>));
         let mix_activated_at_cb = Arc::clone(&mix_activated_at);
@@ -3126,8 +3135,8 @@ mod tests {
             }
         }));
 
-        let alloc = DelegatedOptions::from_allocator_block(Some(&serde_json::json!({})), "x")
-            .unwrap();
+        let alloc =
+            DelegatedOptions::from_allocator_block(Some(&serde_json::json!({})), "x").unwrap();
         let ticket = ensure::supersede();
         ensure::run_with(
             vec![
@@ -3264,7 +3273,10 @@ mod tests {
             started.elapsed()
         );
         assert_eq!(ensure::progress(&mix).unwrap().step, Step::Done);
-        assert!(store.records_for(&mix).iter().any(|r| r.cache.state.is_usable()));
+        assert!(store
+            .records_for(&mix)
+            .iter()
+            .any(|r| r.cache.state.is_usable()));
 
         *crate::lock(&crate::test_support::INSTALLED_ALLOCATOR) = None;
         crate::sealed_store::store::publish(None);
@@ -3312,7 +3324,9 @@ mod tests {
             ) -> Result<(), ApiError> {
                 crate::lock(&self.funded_commitments).push(commitment_hex.to_string());
                 *crate::lock(&self.active_commitment) = Some(commitment_hex.to_string());
-                done(Ok(serde_json::json!({"leaf_index": 9, "tx_hash": "0xfund"}).to_string()));
+                done(Ok(
+                    serde_json::json!({"leaf_index": 9, "tx_hash": "0xfund"}).to_string(),
+                ));
                 Ok(())
             }
 

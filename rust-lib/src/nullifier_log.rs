@@ -67,6 +67,14 @@ pub(crate) fn reset_for_test() {
 }
 
 #[cfg(test)]
+fn prune_floor_for_test(registry: &str, epoch_size_sec: u64) -> u64 {
+    crate::util::lock(&LOG)
+        .as_ref()
+        .and_then(|m| m.get(&(registry.to_string(), epoch_size_sec)))
+        .map_or(0, |s| s.prune_floor)
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -263,5 +271,116 @@ mod tests {
             record_verified(REG, EPOCH_SEC, 102, n, x1, y1, 101),
             RecordOutcome::Fresh
         ));
+    }
+
+    #[test]
+    fn prop_prune_floor_monotonic_and_spikes_never_corrupt_duplicates() {
+        use proptest::prelude::*;
+        use proptest::test_runner::{Config, RngAlgorithm, TestRng, TestRunner};
+
+        let _serial = crate::util::lock(&crate::test_support::TEST_GLOBAL_LOCK);
+
+        let epoch_strat = prop_oneof![
+            5 => 100u64..=112u64,
+            1 => 95u64..=105u64,
+            1 => 1_000_000u64..=1_000_004u64,
+        ];
+        let floor_strat = prop_oneof![
+            5 => 98u64..=112u64,
+            1 => 90u64..=100u64,
+            1 => 999_999u64..=1_000_003u64,
+        ];
+        let op_strat = (epoch_strat, floor_strat, 0u8..4, 0u8..3, 0u8..3);
+        let seq_strat = prop::collection::vec(op_strat, 1..=60);
+
+        let mut runner = TestRunner::new_with_rng(
+            Config::with_cases(512),
+            TestRng::deterministic_rng(RngAlgorithm::ChaCha),
+        );
+        runner
+            .run(&seq_strat, |ops| {
+                reset_for_test();
+                let mut prev_floor = 0u64;
+                let mut seen: HashMap<(u64, [u8; 32]), Shares> = HashMap::new();
+                let mut active_epochs: std::collections::HashSet<u64> =
+                    std::collections::HashSet::new();
+
+                for (epoch, retain_floor, n_tag, x_tag, y_tag) in ops {
+                    let nullifier = [n_tag; 32];
+                    let share_x = [x_tag; 32];
+                    let share_y = [y_tag; 32];
+
+                    let highest_pruned_plus_one = active_epochs
+                        .iter()
+                        .copied()
+                        .filter(|&e| e < retain_floor)
+                        .map(|e| e.saturating_add(1))
+                        .max();
+                    let expected_floor = match highest_pruned_plus_one {
+                        Some(h) => prev_floor.max(retain_floor.min(h)),
+                        None => prev_floor,
+                    };
+
+                    let outcome = record_verified(
+                        REG,
+                        EPOCH_SEC,
+                        epoch,
+                        nullifier,
+                        share_x,
+                        share_y,
+                        retain_floor,
+                    );
+                    let floor = prune_floor_for_test(REG, EPOCH_SEC);
+
+                    prop_assert!(
+                        floor >= prev_floor,
+                        "prune_floor regressed: {floor} < {prev_floor}"
+                    );
+                    prop_assert_eq!(floor, expected_floor);
+                    // A forward clock spike must never jump prune_floor past highest_pruned + 1.
+                    if let Some(h) = highest_pruned_plus_one {
+                        prop_assert!(floor <= prev_floor.max(h));
+                    } else {
+                        prop_assert_eq!(floor, prev_floor);
+                    }
+                    prev_floor = floor;
+                    active_epochs.retain(|&e| e >= floor);
+
+                    match outcome {
+                        RecordOutcome::BelowFloor => {
+                            prop_assert!(epoch < floor);
+                        }
+                        RecordOutcome::Fresh => {
+                            prop_assert!(epoch >= floor);
+                            prop_assert!(
+                                !seen.contains_key(&(epoch, nullifier)),
+                                "previously recorded ({epoch}, {n_tag}) returned Fresh!"
+                            );
+                            seen.insert((epoch, nullifier), (share_x, share_y));
+                            active_epochs.insert(epoch);
+                        }
+                        RecordOutcome::Duplicate => {
+                            prop_assert!(epoch >= floor);
+                            let Some(&(prior_x, _)) = seen.get(&(epoch, nullifier)) else {
+                                prop_assert!(false, "Duplicate without prior recording");
+                                unreachable!();
+                            };
+                            prop_assert_eq!(prior_x, share_x);
+                        }
+                        RecordOutcome::Collision { prior_x, prior_y } => {
+                            prop_assert!(epoch >= floor);
+                            let Some(&(exp_x, exp_y)) = seen.get(&(epoch, nullifier)) else {
+                                prop_assert!(false, "Collision without prior recording");
+                                unreachable!();
+                            };
+                            prop_assert_ne!(exp_x, share_x);
+                            prop_assert_eq!(prior_x, exp_x);
+                            prop_assert_eq!(prior_y, exp_y);
+                        }
+                    }
+                }
+                Ok(())
+            })
+            .unwrap();
     }
 }

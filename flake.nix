@@ -14,7 +14,7 @@
     membership_allocation_client_module.url = "github:logos-co/logos-membership-allocation-client-module";
   };
 
-  outputs = inputs@{ self, logos-module-builder, ... }:
+  outputs = inputs@{ self, logos-module-builder, rln_lez_module, membership_allocation_client_module, ... }:
     let
       nixpkgs = logos-module-builder.inputs.nixpkgs;
       systems = [ "aarch64-darwin" "x86_64-darwin" "aarch64-linux" "x86_64-linux" "x86_64-windows" ];
@@ -83,10 +83,32 @@
               echo "done. bare 'cargo build' now works in rust-lib/"
             '';
           };
+          checkDepLidl = pkgs.writeShellApplication {
+            name = "rln-module-check-dep-lidl";
+            runtimeInputs = [
+              pkgs.bash
+              pkgs.coreutils
+              pkgs.diffutils
+              pkgs.gitMinimal
+              pkgs.gnugrep
+              pkgs.gnused
+            ];
+            text = ''
+              root="''${1:-$(git rev-parse --show-toplevel)}"
+              LEZ_LIDL="${rln_lez_module}/rust-lib/rln_lez_module.lidl" \
+              CLIENT_LIDL="${membership_allocation_client_module.packages.${system}.lidl}/membership_allocation_client_module.lidl" \
+                bash "$root/tools/check-dep-lidl.sh"
+            '';
+          };
         in {
           generate = {
             type = "app";
             program = "${generate}/bin/rln-module-generate";
+          };
+        } // nixpkgs.lib.optionalAttrs (system != "x86_64-windows") {
+          check-dep-lidl = {
+            type = "app";
+            program = "${checkDepLidl}/bin/rln-module-check-dep-lidl";
           };
         });
     };

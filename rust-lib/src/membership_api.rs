@@ -320,10 +320,8 @@ mod tests {
     fn an_allocator_refusal_that_landed_on_chain_is_adopted_before_masking() {
         use crate::provider::fake::{self, FakePayer, FakeRegistry, FakeTree};
         let _serial = crate::lock(&TEST_GLOBAL_LOCK);
-        let dir = std::env::temp_dir().join(format!(
-            "rln-adopt-before-mask-test-{}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("rln-adopt-before-mask-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let (imp, store) = imp_with_store(dir.clone());
         store.unlock("pw").unwrap();
@@ -423,8 +421,7 @@ mod tests {
     fn window_elapsed_is_masked_with_provisioning_while_ensure_runs() {
         use crate::provider::fake::{self, FakePayer, FakeRegistry, FakeTree};
         let _serial = crate::lock(&TEST_GLOBAL_LOCK);
-        let dir =
-            std::env::temp_dir().join(format!("rln-mask-window-prov-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("rln-mask-window-prov-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let (imp, store) = imp_with_store(dir.clone());
         store.unlock("pw").unwrap();
@@ -837,8 +834,7 @@ mod tests {
         use crate::provider::fake::{self, FakePayer, FakeRegistry, FakeTree};
         let _serial = crate::lock(&TEST_GLOBAL_LOCK);
         crate::worker::reset_for_test();
-        let dir =
-            std::env::temp_dir().join(format!("rln-ms-prepared-test-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("rln-ms-prepared-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let (imp, store) = imp_with_store(dir.clone());
         assert!(imp

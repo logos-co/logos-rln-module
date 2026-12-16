@@ -128,6 +128,17 @@ pub fn merge_state(
 ) -> MembershipState {
     match (local, registry_state) {
         (None, None) => MembershipState::Unknown,
+        (Some(record), _) if record.cache.state == MembershipState::Slashed => {
+            MembershipState::Slashed
+        }
+        (Some(record), Some(MembershipState::Slashed))
+            if record.cache.state == MembershipState::Erased =>
+        {
+            MembershipState::Slashed
+        }
+        (Some(record), _) if record.cache.state == MembershipState::Erased => {
+            MembershipState::Erased
+        }
         (_, Some(state)) => state,
         (Some(record), None) => {
             if record.cache.state == MembershipState::Pending {
@@ -468,5 +479,93 @@ mod tests {
             serde_json::to_value(MembershipState::Slashed).unwrap(),
             serde_json::json!("slashed")
         );
+    }
+
+    #[test]
+    fn prop_merge_state_never_regresses_terminal_states() {
+        use proptest::prelude::*;
+        use proptest::test_runner::{Config, RngAlgorithm, TestRng, TestRunner};
+        use MembershipState::*;
+
+        const ALL_STATES: [MembershipState; 10] = [
+            Unknown,
+            Prepared,
+            Pending,
+            Failed,
+            Active,
+            GracePeriod,
+            Expired,
+            ErasedAwaitsWithdrawal,
+            Erased,
+            Slashed,
+        ];
+
+        let state_strat = (0usize..ALL_STATES.len()).prop_map(|i| ALL_STATES[i]);
+        let case_strat = (
+            prop::option::of((
+                state_strat.clone(),
+                0u64..=20_000,
+                prop::option::of(0u64..=20_000),
+                prop::option::of(0u64..=20_000),
+            )),
+            prop::option::of(state_strat),
+            0u64..=25_000,
+        );
+
+        let mut runner = TestRunner::new_with_rng(
+            Config::with_cases(512),
+            TestRng::deterministic_rng(RngAlgorithm::ChaCha),
+        );
+        runner
+            .run(&case_strat, |(local_spec, registry_state, now)| {
+                let record = local_spec.map(|(state, submitted_at, first_active_at, deadline)| {
+                    let mut r = rec(state, submitted_at);
+                    r.cache.first_active_at = first_active_at;
+                    r.cache.confirm_deadline = deadline;
+                    r
+                });
+
+                let merged = merge_state(record.as_ref(), registry_state, now);
+
+                match record.as_ref() {
+                    None => {
+                        prop_assert_eq!(merged, registry_state.unwrap_or(Unknown));
+                    }
+                    Some(r) if r.cache.state == Slashed => {
+                        prop_assert_eq!(merged, Slashed, "Slashed must never regress");
+                    }
+                    Some(r) if r.cache.state == Erased => {
+                        let expected = if registry_state == Some(Slashed) {
+                            Slashed
+                        } else {
+                            Erased
+                        };
+                        prop_assert_eq!(merged, expected, "Erased must never regress");
+                    }
+                    Some(r) => {
+                        if let Some(reg) = registry_state {
+                            prop_assert_eq!(merged, reg);
+                        } else if r.cache.state == Pending {
+                            let expected = if now > confirmation_deadline(r) {
+                                Failed
+                            } else {
+                                Pending
+                            };
+                            prop_assert_eq!(merged, expected);
+                        } else if has_been_active(r) {
+                            prop_assert_eq!(merged, Erased);
+                        } else {
+                            prop_assert_eq!(merged, r.cache.state);
+                        }
+                    }
+                }
+
+                if let Some(r) = record.as_ref() {
+                    let ev = transition_event("h", r, r.cache.state, merged);
+                    prop_assert_eq!(ev.is_none(), r.cache.state == merged);
+                }
+                Ok(())
+            })
+            .unwrap();
     }
 }

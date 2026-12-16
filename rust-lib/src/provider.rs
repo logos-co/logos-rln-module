@@ -347,8 +347,8 @@ pub(crate) fn allocator_discover_async(
     DiscoverReply::from_reply(&raw)
 }
 
-/// The allocation client answers a zone query within 8 s.
-pub(crate) const ZONE_QUERY_TIMEOUT: Duration = Duration::from_secs(12);
+/// The allocation client answers a zone query within 13.5 s; keep headroom below the 20 s caller cut.
+pub(crate) const ZONE_QUERY_TIMEOUT: Duration = Duration::from_secs(16);
 
 #[derive(Clone, Copy)]
 pub(crate) enum ZoneMethod {

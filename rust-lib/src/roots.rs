@@ -371,4 +371,58 @@ mod tests {
         set_window_for_test(canonical, vec![[1u8; 32]], now - STALE_AFTER_SECS - 1);
         assert!(window(canonical).is_none());
     }
+
+    #[test]
+    fn prop_cut_window_respects_cap_and_removal_cutoff() {
+        use proptest::prelude::*;
+        use proptest::test_runner::{Config, RngAlgorithm, TestRng, TestRunner};
+
+        let strat = prop::collection::vec((any::<u8>(), any::<bool>()), 0..=24);
+        let mut runner = TestRunner::new_with_rng(
+            Config::with_cases(512),
+            TestRng::deterministic_rng(RngAlgorithm::ChaCha),
+        );
+        runner
+            .run(&strat, |spec| {
+                let input: Vec<ZoneRoot> = spec
+                    .iter()
+                    .enumerate()
+                    .map(|(idx, &(tag, has_removal))| {
+                        let mut root = [tag; 32];
+                        root[0] = idx as u8;
+                        ZoneRoot { root, has_removal }
+                    })
+                    .collect();
+
+                let win = cut_window(&input);
+                prop_assert!(win.len() <= WINDOW_CAP);
+                prop_assert!(win.len() <= input.len());
+
+                let expected_prefix: Vec<[u8; 32]> =
+                    input.iter().take(win.len()).map(|r| r.root).collect();
+                prop_assert_eq!(&win, &expected_prefix);
+
+                match input.iter().position(|r| r.has_removal) {
+                    Some(first_removal) if first_removal < WINDOW_CAP => {
+                        prop_assert_eq!(win.len(), first_removal + 1);
+                        prop_assert_eq!(win.last().copied(), Some(input[first_removal].root));
+                        for older in &input[(first_removal + 1)..] {
+                            prop_assert!(!win.contains(&older.root));
+                        }
+                    }
+                    _ => {
+                        prop_assert_eq!(win.len(), input.len().min(WINDOW_CAP));
+                        for r in input.iter().take(win.len()) {
+                            prop_assert!(!r.has_removal);
+                        }
+                    }
+                }
+
+                // Applying cut_window again to the surviving prefix is idempotent.
+                let surviving = &input[..win.len()];
+                prop_assert_eq!(cut_window(surviving), win);
+                Ok(())
+            })
+            .unwrap();
+    }
 }

@@ -317,4 +317,113 @@ mod tests {
         assert_eq!(served.root, Some([2; 32]));
         assert!(hit(hash, 1).is_none());
     }
+
+    #[test]
+    fn prop_out_of_order_publish_never_overwrites_newer_version() {
+        use proptest::prelude::*;
+        use proptest::test_runner::{Config, RngAlgorithm, TestRng, TestRunner};
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        static CASE_ID: AtomicU64 = AtomicU64::new(0);
+
+        #[derive(Clone, Debug)]
+        enum Op {
+            Claim { leaf_index: u64, tag: u8 },
+            Publish(usize),
+        }
+
+        let op_strat = prop_oneof![
+            2 => (0u64..8, any::<u8>()).prop_map(|(leaf_index, tag)| Op::Claim { leaf_index, tag }),
+            3 => (0usize..32).prop_map(Op::Publish),
+        ];
+        let seq_strat = prop::collection::vec(op_strat, 1..=60);
+
+        let mut runner = TestRunner::new_with_rng(
+            Config::with_cases(512),
+            TestRng::deterministic_rng(RngAlgorithm::ChaCha),
+        );
+        runner
+            .run(&seq_strat, |ops| {
+                let id = CASE_ID.fetch_add(1, Ordering::Relaxed);
+                let hash = format!("path-cache-prop-{id}");
+
+                // Publishing to an unclaimed hash is always rejected.
+                let unclaimed_published = publish_path(
+                    &hash,
+                    PreparedPath {
+                        path_elements_hex: vec!["00".repeat(32)],
+                        path_indices: vec![0],
+                        leaf_index: 0,
+                        version: 1,
+                        root: Some([0; 32]),
+                    },
+                );
+                prop_assert!(!unclaimed_published);
+                prop_assert!(hit(&hash, 0).is_none());
+
+                let mut pending: Vec<(u64, u64, u8)> = Vec::new();
+                let mut last_claimed = 0u64;
+                let mut visible: Option<(u64, u64, u8)> = None;
+
+                for op in ops {
+                    match op {
+                        Op::Claim { leaf_index, tag } => {
+                            let v = claim_version(&hash);
+                            prop_assert!(
+                                v > last_claimed,
+                                "claimed versions must strictly increase"
+                            );
+                            last_claimed = v;
+                            pending.push((v, leaf_index, tag));
+                        }
+                        Op::Publish(pick) => {
+                            if pending.is_empty() {
+                                continue;
+                            }
+                            let idx = pick % pending.len();
+                            let (version, leaf_index, tag) = pending.remove(idx);
+                            let elem = format!("{tag:02x}").repeat(32);
+                            let bit = tag & 1;
+                            let root = [tag; 32];
+                            let accepted = publish_path(
+                                &hash,
+                                PreparedPath {
+                                    path_elements_hex: vec![elem],
+                                    path_indices: vec![bit],
+                                    leaf_index,
+                                    version,
+                                    root: Some(root),
+                                },
+                            );
+
+                            let should_accept =
+                                visible.is_none_or(|(cur_v, _, _)| version >= cur_v);
+                            prop_assert_eq!(accepted, should_accept);
+                            if should_accept {
+                                visible = Some((version, leaf_index, tag));
+                            }
+                        }
+                    }
+
+                    match visible {
+                        None => {
+                            prop_assert!(hit(&hash, 0).is_none());
+                        }
+                        Some((exp_v, exp_leaf, exp_tag)) => {
+                            let served = hit(&hash, exp_leaf).expect("published path visible");
+                            prop_assert_eq!(served.version, exp_v);
+                            prop_assert_eq!(served.root, Some([exp_tag; 32]));
+                            prop_assert_eq!(served.path_indices, vec![exp_tag & 1]);
+                            prop_assert_eq!(
+                                served.path_elements_hex,
+                                vec![format!("{exp_tag:02x}").repeat(32)]
+                            );
+                            prop_assert!(hit(&hash, exp_leaf.wrapping_add(1)).is_none());
+                        }
+                    }
+                }
+                Ok(())
+            })
+            .unwrap();
+    }
 }

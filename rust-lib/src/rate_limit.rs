@@ -394,4 +394,275 @@ mod tests {
         assert_eq!(remaining(&reloaded.allocations, APP_A, 7, 5), 3);
         assert_eq!(reserve_slot(&mut reloaded, APP_A, 7, 6, 5), Ok(2));
     }
+
+    #[test]
+    fn prop_reserve_and_release_never_double_issue_message_id() {
+        use proptest::prelude::*;
+        use proptest::test_runner::{Config, RngAlgorithm, TestRng, TestRunner};
+        use std::collections::{HashMap, HashSet};
+
+        const APPS: [&str; 3] = ["aa", "bb", "cc"];
+
+        #[derive(Clone, Debug)]
+        enum Op {
+            Reserve {
+                app_idx: usize,
+                epoch: u64,
+                retain_floor: u64,
+                rate_limit: u64,
+            },
+            Release {
+                app_idx: usize,
+                epoch: u64,
+                message_id: u64,
+            },
+        }
+
+        let epoch_strat = prop_oneof![
+            4 => 10u64..=20u64,
+            1 => 5u64..=12u64,
+            1 => 1_000_000u64..=1_000_003u64,
+        ];
+        let op_strat = prop_oneof![
+            3 => (0usize..3, epoch_strat.clone(), epoch_strat.clone(), 0u64..=6).prop_map(
+                |(app_idx, epoch, retain_floor, rate_limit)| Op::Reserve {
+                    app_idx,
+                    epoch,
+                    retain_floor,
+                    rate_limit,
+                }
+            ),
+            2 => (0usize..3, epoch_strat, 0u64..=7).prop_map(|(app_idx, epoch, message_id)| {
+                Op::Release {
+                    app_idx,
+                    epoch,
+                    message_id,
+                }
+            }),
+        ];
+        let seq_strat = prop::collection::vec(op_strat, 1..=80);
+
+        let mut runner = TestRunner::new_with_rng(
+            Config::with_cases(512),
+            TestRng::deterministic_rng(RngAlgorithm::ChaCha),
+        );
+        runner
+            .run(&seq_strat, |ops| {
+                let mut alloc = AllocationState::default();
+                let mut live_issued: HashSet<(usize, u64, u64)> = HashSet::new();
+                let mut high_water: HashMap<(usize, u64), u64> = HashMap::new();
+                let mut prev_floor = 0u64;
+
+                for op in ops {
+                    match op {
+                        Op::Reserve {
+                            app_idx,
+                            epoch,
+                            retain_floor,
+                            rate_limit,
+                        } => {
+                            let app = APPS[app_idx];
+                            let before = alloc.clone();
+                            let res = reserve_slot(&mut alloc, app, epoch, retain_floor, rate_limit);
+
+                            prop_assert!(
+                                alloc.prune_floor >= prev_floor,
+                                "prune_floor must be monotonic: {} < {}",
+                                alloc.prune_floor,
+                                prev_floor
+                            );
+                            prev_floor = alloc.prune_floor;
+                            prop_assert!(alloc.allocations.iter().all(|a| a.epoch >= prev_floor));
+
+                            match res {
+                                Ok(slot) => {
+                                    prop_assert!(slot < rate_limit);
+                                    prop_assert!(epoch >= alloc.prune_floor);
+                                    prop_assert!(
+                                        live_issued.insert((app_idx, epoch, slot)),
+                                        "double-issued ({app}, epoch={epoch}, message_id={slot}) without intervening release!"
+                                    );
+                                    let entry = high_water.entry((app_idx, epoch)).or_insert(0);
+                                    if slot + 1 > *entry {
+                                        *entry = slot + 1;
+                                    }
+                                    live_issued.retain(|&(_, e, _)| e >= prev_floor);
+                                    high_water.retain(|&(_, e), _| e >= prev_floor);
+
+                                    let live_in_bounds = live_issued
+                                        .iter()
+                                        .filter(|&&(a, e, id)| {
+                                            a == app_idx && e == epoch && id < rate_limit
+                                        })
+                                        .count()
+                                        as u64;
+                                    prop_assert_eq!(
+                                        remaining(&alloc.allocations, app, epoch, rate_limit),
+                                        rate_limit.saturating_sub(live_in_bounds)
+                                    );
+                                }
+                                Err(_) => {
+                                    prop_assert_eq!(
+                                        &alloc.allocations,
+                                        &before.allocations,
+                                        "failed reservation mutated allocations"
+                                    );
+                                    prop_assert_eq!(
+                                        alloc.prune_floor,
+                                        before.prune_floor,
+                                        "failed reservation mutated prune_floor"
+                                    );
+                                }
+                            }
+                        }
+                        Op::Release {
+                            app_idx,
+                            epoch,
+                            message_id,
+                        } => {
+                            let app = APPS[app_idx];
+                            let res = release_slot(&mut alloc, app, epoch, message_id);
+                            prop_assert_eq!(alloc.prune_floor, prev_floor);
+                            match res {
+                                Ok(()) => {
+                                    prop_assert!(epoch >= prev_floor);
+                                    prop_assert!(
+                                        live_issued.remove(&(app_idx, epoch, message_id)),
+                                        "release_slot succeeded for non-live ({app}, {epoch}, {message_id})"
+                                    );
+                                }
+                                Err(ReleaseError::EpochBelowFloor) => {
+                                    prop_assert!(epoch < prev_floor);
+                                }
+                                Err(ReleaseError::AlreadyReleased) => {
+                                    prop_assert!(epoch >= prev_floor);
+                                    prop_assert!(!live_issued.contains(&(app_idx, epoch, message_id)));
+                                    let used =
+                                        high_water.get(&(app_idx, epoch)).copied().unwrap_or(0);
+                                    prop_assert!(message_id < used);
+                                }
+                                Err(ReleaseError::NotAllocated) => {
+                                    prop_assert!(epoch >= prev_floor);
+                                    prop_assert!(!live_issued.contains(&(app_idx, epoch, message_id)));
+                                }
+                            }
+                        }
+                    }
+                }
+                Ok(())
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn prop_restart_never_reissues_previously_issued_slot() {
+        use proptest::prelude::*;
+        use proptest::test_runner::{Config, RngAlgorithm, TestRng, TestRunner};
+        use std::collections::HashSet;
+
+        const APPS: [&str; 2] = ["aa", "bb"];
+
+        #[derive(Clone, Debug)]
+        enum Op {
+            Reserve {
+                app_idx: usize,
+                epoch: u64,
+                retain_floor: u64,
+                rate_limit: u64,
+            },
+            Release {
+                app_idx: usize,
+                epoch: u64,
+                message_id: u64,
+            },
+            Restart,
+        }
+
+        let op_strat = prop_oneof![
+            4 => (0usize..2, 10u64..=16, 8u64..=16, 1u64..=5).prop_map(
+                |(app_idx, epoch, retain_floor, rate_limit)| Op::Reserve {
+                    app_idx,
+                    epoch,
+                    retain_floor,
+                    rate_limit,
+                }
+            ),
+            2 => (0usize..2, 10u64..=16, 0u64..=5).prop_map(|(app_idx, epoch, message_id)| {
+                Op::Release {
+                    app_idx,
+                    epoch,
+                    message_id,
+                }
+            }),
+            1 => Just(Op::Restart),
+        ];
+        let seq_strat = prop::collection::vec(op_strat, 1..=60);
+
+        let mut runner = TestRunner::new_with_rng(
+            Config::with_cases(512),
+            TestRng::deterministic_rng(RngAlgorithm::ChaCha),
+        );
+        runner
+            .run(&seq_strat, |ops| {
+                let mut alloc = AllocationState::default();
+                let mut live_in_process: HashSet<(usize, u64, u64)> = HashSet::new();
+                let mut sealed_prior_process: HashSet<(usize, u64, u64)> = HashSet::new();
+
+                for op in ops {
+                    match op {
+                        Op::Reserve {
+                            app_idx,
+                            epoch,
+                            retain_floor,
+                            rate_limit,
+                        } => {
+                            let app = APPS[app_idx];
+                            if let Ok(slot) =
+                                reserve_slot(&mut alloc, app, epoch, retain_floor, rate_limit)
+                            {
+                                prop_assert!(
+                                    !sealed_prior_process.contains(&(app_idx, epoch, slot)),
+                                    "reissued slot from prior process after restart: ({app}, {epoch}, {slot})"
+                                );
+                                prop_assert!(
+                                    live_in_process.insert((app_idx, epoch, slot)),
+                                    "double-issued slot in process: ({app}, {epoch}, {slot})"
+                                );
+                            }
+                        }
+                        Op::Release {
+                            app_idx,
+                            epoch,
+                            message_id,
+                        } => {
+                            // Only release slots reserved in the current process.
+                            if live_in_process.contains(&(app_idx, epoch, message_id)) {
+                                let app = APPS[app_idx];
+                                match release_slot(&mut alloc, app, epoch, message_id) {
+                                    Ok(()) => {
+                                        live_in_process.remove(&(app_idx, epoch, message_id));
+                                    }
+                                    Err(ReleaseError::EpochBelowFloor) => {
+                                        prop_assert!(epoch < alloc.prune_floor);
+                                    }
+                                    Err(other) => {
+                                        prop_assert!(
+                                            false,
+                                            "unexpected release failure for live slot: {other:?}"
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                        Op::Restart => {
+                            let wire = serde_json::to_string(&alloc).unwrap();
+                            alloc = serde_json::from_str(&wire).unwrap();
+                            sealed_prior_process.extend(live_in_process.drain());
+                        }
+                    }
+                }
+                Ok(())
+            })
+            .unwrap();
+    }
 }

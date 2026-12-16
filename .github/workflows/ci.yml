@@ -45,6 +45,10 @@ jobs:
             rust-lib
             rust-lib/rln-signal
 
+      - name: cargo fmt
+        working-directory: rust-lib
+        run: cargo fmt -- --check
+
       - name: cargo clippy
         working-directory: rust-lib
         run: cargo clippy --locked --all-targets -- -D warnings
@@ -52,6 +56,10 @@ jobs:
       - name: cargo test
         working-directory: rust-lib
         run: cargo test --locked -- --skip keychain
+
+      - name: cargo fmt (rln-signal)
+        working-directory: rust-lib/rln-signal
+        run: cargo fmt -- --check
 
       - name: cargo clippy (rln-signal)
         working-directory: rust-lib/rln-signal
@@ -77,3 +85,6 @@ jobs:
 
       - name: Build the module bundle
         run: nix build .#lgx -L
+
+      - name: Check dependency LIDL parity
+        run: nix run .#check-dep-lidl -L

@@ -1798,7 +1798,11 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(unalloc.kind, ErrorKind::InvalidArgument);
-        assert!(unalloc.message.contains("not allocated"), "{}", unalloc.message);
+        assert!(
+            unalloc.message.contains("not allocated"),
+            "{}",
+            unalloc.message
+        );
 
         // Wrong / stale / future / negative epochs and negative message_id must fail.
         for (bad_epoch, bad_id) in [

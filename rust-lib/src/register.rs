@@ -429,11 +429,7 @@ fn parse_funded_cap(raw: Option<&str>) -> Result<usize, ApiError> {
 struct FundedClaim(String);
 
 impl FundedClaim {
-    fn take(
-        registry: &str,
-        live_count: usize,
-        raw_env: Option<&str>,
-    ) -> Result<Self, ApiError> {
+    fn take(registry: &str, live_count: usize, raw_env: Option<&str>) -> Result<Self, ApiError> {
         let cap = parse_funded_cap(raw_env)?;
         let mut map = lock(&FUNDED_IN_FLIGHT);
         let map = map.get_or_insert_with(std::collections::HashMap::new);
@@ -572,15 +568,21 @@ pub(crate) fn prepare_scoped(
     if let Some(rec) = records.iter().find(|r| {
         !r.quarantined && r.cache.state.is_live() && r.identity.rln_identifier == rln_id_hex
     }) {
-        return Ok(views::public_membership(&rec.hash, rec, false, false, false));
+        return Ok(views::public_membership(
+            &rec.hash, rec, false, false, false,
+        ));
     }
     if let Some(rec) = prepared_record(&records, rln_id_hex) {
         poller::ensure_running();
-        return Ok(views::public_membership(&rec.hash, &rec, false, false, false));
+        return Ok(views::public_membership(
+            &rec.hash, &rec, false, false, false,
+        ));
     }
     if let Some(rec) = reusable_failed_record(&records, rln_id_hex) {
         poller::ensure_running();
-        return Ok(views::public_membership(&rec.hash, &rec, false, false, false));
+        return Ok(views::public_membership(
+            &rec.hash, &rec, false, false, false,
+        ));
     }
     if !store.is_unlocked() {
         return Err(ApiError::new(
@@ -700,12 +702,7 @@ pub(crate) fn register_scoped(
                 m.retryable = None;
                 m.confirm_deadline = Some(deadline);
             })?;
-            lifecycle::emit_transition(
-                &existing.hash,
-                &existing,
-                prior,
-                MembershipState::Pending,
-            );
+            lifecycle::emit_transition(&existing.hash, &existing, prior, MembershipState::Pending);
             (
                 existing.hash.clone(),
                 existing.identity.identity_commitment.clone(),
@@ -1998,9 +1995,18 @@ mod tests {
 
     #[test]
     fn funded_cap_parser_validates_bounds_and_fails_closed() {
-        assert_eq!(parse_funded_cap(None).unwrap(), DEFAULT_MAX_FUNDED_PER_REGISTRY);
-        assert_eq!(parse_funded_cap(Some("")).unwrap(), DEFAULT_MAX_FUNDED_PER_REGISTRY);
-        assert_eq!(parse_funded_cap(Some("  ")).unwrap(), DEFAULT_MAX_FUNDED_PER_REGISTRY);
+        assert_eq!(
+            parse_funded_cap(None).unwrap(),
+            DEFAULT_MAX_FUNDED_PER_REGISTRY
+        );
+        assert_eq!(
+            parse_funded_cap(Some("")).unwrap(),
+            DEFAULT_MAX_FUNDED_PER_REGISTRY
+        );
+        assert_eq!(
+            parse_funded_cap(Some("  ")).unwrap(),
+            DEFAULT_MAX_FUNDED_PER_REGISTRY
+        );
         assert_eq!(parse_funded_cap(Some("0")).unwrap(), 0);
         assert_eq!(parse_funded_cap(Some("12")).unwrap(), 12);
         assert_eq!(
@@ -2016,8 +2022,7 @@ mod tests {
     #[test]
     fn funded_registration_stops_at_live_cap_without_minting_or_spending() {
         let _serial = crate::lock(&TEST_GLOBAL_LOCK);
-        let dir =
-            std::env::temp_dir().join(format!("rln-funded-cap-test-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("rln-funded-cap-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let (_imp, store) = imp_with_store(dir.clone());
         store.unlock("pw").unwrap();
