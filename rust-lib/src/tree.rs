@@ -13,6 +13,26 @@ pub(crate) struct ZoneRoot {
     pub has_removal: bool,
 }
 
+/// One canonical historical root valid over `[from_timestamp_ms, to_timestamp_ms]`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct HistoricalRoot {
+    pub root: [u8; 32],
+    pub to_lez_block_id: u64,
+    pub from_timestamp_ms: u64,
+    pub to_timestamp_ms: u64,
+    pub has_removal: bool,
+    pub finalized: bool,
+}
+
+/// Parsed reply from `zone_roots_range`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct HistoricalRootsReply {
+    pub roots: Vec<HistoricalRoot>,
+    pub truncated: bool,
+    pub slashed_secrets: Vec<[u8; 32]>,
+    pub head_timestamp_ms: Option<u64>,
+}
+
 /// One leaf's Merkle path as the RLN zone serves it. The zone and the
 /// allocation client check its shape only; `check` is the hash check.
 pub(crate) struct MerkleProof {
@@ -29,6 +49,31 @@ pub(crate) struct MerkleProof {
 pub(crate) trait TreeSource: Send + Sync {
     /// The registry's newest valid roots, newest first.
     fn roots(&self, registry: &CanonicalRegistryId) -> Result<Vec<ZoneRoot>, ApiError>;
+
+    /// The registry's newest valid roots along with any slashed identity secrets
+    /// reported by the zone.
+    fn roots_with_slashed(
+        &self,
+        registry: &CanonicalRegistryId,
+    ) -> Result<(Vec<ZoneRoot>, Vec<[u8; 32]>), ApiError> {
+        self.roots(registry).map(|roots| (roots, Vec::new()))
+    }
+
+    /// Canonical historical roots covering `[from_timestamp_ms, to_timestamp_ms]`
+    /// plus `leading_window` prior valid roots active at `from_timestamp_ms`.
+    fn roots_in_range(
+        &self,
+        registry: &CanonicalRegistryId,
+        from_timestamp_ms: u64,
+        to_timestamp_ms: u64,
+        leading_window: u32,
+    ) -> Result<HistoricalRootsReply, ApiError> {
+        let _ = (registry, from_timestamp_ms, to_timestamp_ms, leading_window);
+        Err(ApiError::new(
+            ErrorKind::NotReady,
+            "historical root queries are not supported by this tree source",
+        ))
+    }
 
     /// The path of `leaf_index` at one of the registry's newest valid roots.
     fn merkle_proof(
@@ -72,6 +117,64 @@ pub(crate) fn roots_from_zone_json(v: &Value) -> Result<Vec<ZoneRoot>, ApiError>
             })
         })
         .collect()
+}
+
+/// Optional `slashed_secrets` hex array from `zone_roots` / `zone_roots_range`.
+pub(crate) fn slashed_secrets_from_zone_json(v: &Value) -> Result<Vec<[u8; 32]>, ApiError> {
+    match v.get("slashed_secrets") {
+        None | Some(Value::Null) => Ok(Vec::new()),
+        Some(arr) => hex32_array(Some(arr), "zone slashed_secrets"),
+    }
+}
+
+/// The `zone_roots_range` reply: `{head?, roots: [...], truncated?, slashed_secrets?}`.
+pub(crate) fn historical_roots_from_zone_json(v: &Value) -> Result<HistoricalRootsReply, ApiError> {
+    let roots = v
+        .get("roots")
+        .and_then(Value::as_array)
+        .ok_or_else(|| fault("zone historical roots reply has no roots array"))?
+        .iter()
+        .map(|r| {
+            let from_timestamp_ms = r
+                .get("from_timestamp_ms")
+                .and_then(Value::as_u64)
+                .ok_or_else(|| fault("historical root has no from_timestamp_ms"))?;
+            let to_timestamp_ms = r
+                .get("to_timestamp_ms")
+                .and_then(Value::as_u64)
+                .ok_or_else(|| fault("historical root has no to_timestamp_ms"))?;
+            if from_timestamp_ms > to_timestamp_ms {
+                return Err(fault("historical root has inverted timestamps"));
+            }
+            Ok(HistoricalRoot {
+                root: hex32(r.get("root"), "historical root")?,
+                to_lez_block_id: r
+                    .get("to_lez_block_id")
+                    .and_then(Value::as_u64)
+                    .ok_or_else(|| fault("historical root has no to_lez_block_id"))?,
+                from_timestamp_ms,
+                to_timestamp_ms,
+                has_removal: r
+                    .get("has_removal")
+                    .and_then(Value::as_bool)
+                    .ok_or_else(|| fault("historical root has no has_removal flag"))?,
+                finalized: r.get("finalized").and_then(Value::as_bool).unwrap_or(false),
+            })
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let truncated = v.get("truncated").and_then(Value::as_bool).unwrap_or(false);
+    let slashed_secrets = slashed_secrets_from_zone_json(v)?;
+    let head_timestamp_ms = v
+        .get("head")
+        .and_then(Value::as_object)
+        .and_then(|h| h.get("lez_timestamp_ms"))
+        .and_then(Value::as_u64);
+    Ok(HistoricalRootsReply {
+        roots,
+        truncated,
+        slashed_secrets,
+        head_timestamp_ms,
+    })
 }
 
 impl MerkleProof {
@@ -315,5 +418,47 @@ mod tests {
         assert_eq!(wire["root"], bytes_to_hex(&tree.root()));
         assert_eq!(wire["valid_roots"], json!([bytes_to_hex(&tree.root())]));
         assert_eq!(wire["path_indices"].as_array().unwrap().len(), 20);
+    }
+
+    #[test]
+    fn historical_roots_decode_head_timestamp_and_defaults() {
+        let root_hex = "ab".repeat(32);
+        let secret_hex = "cd".repeat(32);
+        let with_head = historical_roots_from_zone_json(&json!({
+            "head": {
+                "lez_block_id": 42,
+                "lez_timestamp_ms": 999_000,
+                "root": root_hex,
+            },
+            "roots": [{
+                "root": root_hex,
+                "to_lez_block_id": 40,
+                "from_timestamp_ms": 100_000,
+                "to_timestamp_ms": 200_000,
+                "has_removal": false,
+                "finalized": true,
+            }],
+            "truncated": false,
+            "slashed_secrets": [secret_hex],
+        }))
+        .unwrap();
+        assert_eq!(with_head.head_timestamp_ms, Some(999_000));
+        assert!(!with_head.truncated);
+        assert_eq!(with_head.slashed_secrets, vec![[0xcd; 32]]);
+        assert_eq!(with_head.roots.len(), 1);
+        assert!(with_head.roots[0].finalized);
+
+        let without_head = historical_roots_from_zone_json(&json!({
+            "roots": [{
+                "root": root_hex,
+                "to_lez_block_id": 40,
+                "from_timestamp_ms": 100_000,
+                "to_timestamp_ms": 200_000,
+                "has_removal": true,
+            }]
+        }))
+        .unwrap();
+        assert_eq!(without_head.head_timestamp_ms, None);
+        assert!(!without_head.roots[0].finalized);
     }
 }

@@ -353,6 +353,7 @@ pub(crate) const ZONE_QUERY_TIMEOUT: Duration = Duration::from_secs(12);
 #[derive(Clone, Copy)]
 pub(crate) enum ZoneMethod {
     Roots,
+    RootsRange,
     MerkleProof,
 }
 
@@ -360,6 +361,7 @@ impl ZoneMethod {
     fn name(self) -> &'static str {
         match self {
             ZoneMethod::Roots => "zone_roots",
+            ZoneMethod::RootsRange => "zone_roots_range",
             ZoneMethod::MerkleProof => "zone_merkle_proof",
         }
     }
@@ -398,6 +400,9 @@ pub(crate) fn zone_query(
     let raw = await_reply(name, ZONE_QUERY_TIMEOUT, |done| match method {
         ZoneMethod::Roots => {
             client.zone_roots_async_with_timeout(&args_json, ZONE_QUERY_TIMEOUT, done)
+        }
+        ZoneMethod::RootsRange => {
+            client.zone_roots_range_async_with_timeout(&args_json, ZONE_QUERY_TIMEOUT, done)
         }
         ZoneMethod::MerkleProof => {
             client.zone_merkle_proof_async_with_timeout(&args_json, ZONE_QUERY_TIMEOUT, done)
@@ -740,6 +745,15 @@ pub(crate) mod fake {
 
         fn roots(&self, _: &CanonicalRegistryId) -> Result<Vec<ZoneRoot>, ApiError> {
             crate::zone::read_roots_reply(self.roots.as_ref().ok_or_else(|| unanswered("roots"))?)
+        }
+
+        fn roots_with_slashed(
+            &self,
+            _: &CanonicalRegistryId,
+        ) -> Result<(Vec<ZoneRoot>, Vec<[u8; 32]>), ApiError> {
+            crate::zone::read_roots_with_slashed_reply(
+                self.roots.as_ref().ok_or_else(|| unanswered("roots"))?,
+            )
         }
     }
 

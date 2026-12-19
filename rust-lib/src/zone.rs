@@ -7,7 +7,10 @@ use serde_json::Value;
 
 use crate::error::{ApiError, ErrorKind};
 use crate::registry_id::CanonicalRegistryId;
-use crate::tree::{roots_from_zone_json, MerkleProof, TreeSource, ZoneRoot};
+use crate::tree::{
+    historical_roots_from_zone_json, roots_from_zone_json, slashed_secrets_from_zone_json,
+    HistoricalRootsReply, MerkleProof, TreeSource, ZoneRoot,
+};
 
 /// The roots asked of the zone: the RFC's window size.
 pub(crate) const ROOTS_ASKED: u64 = 5;
@@ -112,11 +115,33 @@ fn refusal(method: &str, reply: &Value) -> Option<ApiError> {
 }
 
 /// `zone_roots`'s reply, refusal or roots.
+#[cfg(test)]
 pub(crate) fn read_roots_reply(reply: &Value) -> Result<Vec<ZoneRoot>, ApiError> {
     if let Some(e) = refusal("zone_roots", reply) {
         return Err(e);
     }
     roots_from_zone_json(reply)
+}
+
+/// `zone_roots`'s reply: roots and optional `slashed_secrets`.
+pub(crate) fn read_roots_with_slashed_reply(
+    reply: &Value,
+) -> Result<(Vec<ZoneRoot>, Vec<[u8; 32]>), ApiError> {
+    if let Some(e) = refusal("zone_roots", reply) {
+        return Err(e);
+    }
+    Ok((
+        roots_from_zone_json(reply)?,
+        slashed_secrets_from_zone_json(reply)?,
+    ))
+}
+
+/// `zone_roots_range`'s reply, refusal or historical roots + `slashed_secrets`.
+pub(crate) fn read_roots_range_reply(reply: &Value) -> Result<HistoricalRootsReply, ApiError> {
+    if let Some(e) = refusal("zone_roots_range", reply) {
+        return Err(e);
+    }
+    historical_roots_from_zone_json(reply)
 }
 
 /// `zone_merkle_proof`'s reply, refusal or proof, for the leaf that was asked.
@@ -139,10 +164,34 @@ pub(crate) static ZONE: ZoneTree = ZoneTree;
 
 impl TreeSource for ZoneTree {
     fn roots(&self, registry: &CanonicalRegistryId) -> Result<Vec<ZoneRoot>, ApiError> {
+        self.roots_with_slashed(registry).map(|(roots, _)| roots)
+    }
+
+    fn roots_with_slashed(
+        &self,
+        registry: &CanonicalRegistryId,
+    ) -> Result<(Vec<ZoneRoot>, Vec<[u8; 32]>), ApiError> {
         let mut args = query_args(registry);
         args["windowSize"] = ROOTS_ASKED.into();
-        read_roots_reply(&crate::provider::zone_query(
+        read_roots_with_slashed_reply(&crate::provider::zone_query(
             crate::provider::ZoneMethod::Roots,
+            &args,
+        )?)
+    }
+
+    fn roots_in_range(
+        &self,
+        registry: &CanonicalRegistryId,
+        from_timestamp_ms: u64,
+        to_timestamp_ms: u64,
+        leading_window: u32,
+    ) -> Result<HistoricalRootsReply, ApiError> {
+        let mut args = query_args(registry);
+        args["fromTimestampMs"] = from_timestamp_ms.into();
+        args["toTimestampMs"] = to_timestamp_ms.into();
+        args["leadingWindow"] = leading_window.into();
+        read_roots_range_reply(&crate::provider::zone_query(
+            crate::provider::ZoneMethod::RootsRange,
             &args,
         )?)
     }
