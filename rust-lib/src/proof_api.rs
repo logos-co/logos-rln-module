@@ -298,6 +298,149 @@ pub(crate) fn epoch_binding_holds(
         && proof::expected_external_nullifier(expected_epoch, rln_identifier) == *bound
 }
 
+const DEFAULT_HISTORICAL_TOLERANCE_SEC: u64 = 20;
+const MAX_HISTORICAL_TOLERANCE_SEC: u64 = 3_600;
+const DEFAULT_HISTORICAL_ROOT_WINDOW: u32 = 5;
+const MAX_HISTORICAL_ROOT_WINDOW: u32 = 64;
+const DEFAULT_HISTORICAL_MAX_AGE_SEC: u64 = 172_800; // 2 days
+const MAX_HISTORICAL_MAX_AGE_SEC: u64 = 30 * 86_400; // 30 days
+const MAX_BATCH_ITEMS: usize = 512;
+const MAX_BATCH_FALLBACK_FETCHES: usize = 16;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ValidateMode {
+    Live,
+    Historical {
+        tolerance_sec: u64,
+        root_window_size: u32,
+        max_age_sec: u64,
+    },
+}
+
+impl ValidateMode {
+    pub(crate) fn parse(options_json: &str) -> Result<Self, ApiError> {
+        let trimmed = options_json.trim();
+        if trimmed.is_empty() {
+            return Ok(ValidateMode::Live);
+        }
+        let value: serde_json::Value = serde_json::from_str(trimmed)
+            .map_err(|e| ApiError::new(ErrorKind::InvalidArgument, format!("options_json: {e}")))?;
+        let obj = value.as_object().ok_or_else(|| {
+            ApiError::new(ErrorKind::InvalidArgument, "options_json must be an object")
+        })?;
+        let mode_str = match obj.get("mode") {
+            None | Some(serde_json::Value::Null) => "live",
+            Some(serde_json::Value::String(s)) => s.as_str(),
+            Some(_) => {
+                return Err(ApiError::new(
+                    ErrorKind::InvalidArgument,
+                    "options_json.mode must be a string ('live' or 'historical')",
+                ));
+            }
+        };
+        match mode_str {
+            "live" => {
+                for key in obj.keys() {
+                    if key != "mode" {
+                        return Err(ApiError::new(
+                            ErrorKind::InvalidArgument,
+                            format!(
+                                "options_json: unknown or unsupported key '{key}' for live mode"
+                            ),
+                        ));
+                    }
+                }
+                Ok(ValidateMode::Live)
+            }
+            "historical" => {
+                for key in obj.keys() {
+                    if !matches!(
+                        key.as_str(),
+                        "mode" | "tolerance_sec" | "root_window_size" | "max_age_sec"
+                    ) {
+                        return Err(ApiError::new(
+                            ErrorKind::InvalidArgument,
+                            format!("options_json: unknown key '{key}'"),
+                        ));
+                    }
+                }
+                let tolerance_sec = match obj.get("tolerance_sec") {
+                    None | Some(serde_json::Value::Null) => DEFAULT_HISTORICAL_TOLERANCE_SEC,
+                    Some(v) => v
+                        .as_u64()
+                        .filter(|n| *n <= MAX_HISTORICAL_TOLERANCE_SEC)
+                        .ok_or_else(|| {
+                            ApiError::new(
+                                ErrorKind::InvalidArgument,
+                                format!(
+                                    "options_json.tolerance_sec must be 0 to {MAX_HISTORICAL_TOLERANCE_SEC}"
+                                ),
+                            )
+                        })?,
+                };
+                let root_window_size = match obj.get("root_window_size") {
+                    None | Some(serde_json::Value::Null) => DEFAULT_HISTORICAL_ROOT_WINDOW,
+                    Some(v) => v
+                        .as_u64()
+                        .and_then(|n| u32::try_from(n).ok())
+                        .filter(|n| (1..=MAX_HISTORICAL_ROOT_WINDOW).contains(n))
+                        .ok_or_else(|| {
+                            ApiError::new(
+                                ErrorKind::InvalidArgument,
+                                format!(
+                                    "options_json.root_window_size must be 1 to {MAX_HISTORICAL_ROOT_WINDOW}"
+                                ),
+                            )
+                        })?,
+                };
+                let max_age_sec = match obj.get("max_age_sec") {
+                    None | Some(serde_json::Value::Null) => DEFAULT_HISTORICAL_MAX_AGE_SEC,
+                    Some(v) => v
+                        .as_u64()
+                        .filter(|n| *n <= MAX_HISTORICAL_MAX_AGE_SEC)
+                        .ok_or_else(|| {
+                            ApiError::new(
+                                ErrorKind::InvalidArgument,
+                                format!(
+                                    "options_json.max_age_sec must be 0 to {MAX_HISTORICAL_MAX_AGE_SEC}"
+                                ),
+                            )
+                        })?,
+                };
+                Ok(ValidateMode::Historical {
+                    tolerance_sec,
+                    root_window_size,
+                    max_age_sec,
+                })
+            }
+            other => Err(ApiError::new(
+                ErrorKind::InvalidArgument,
+                format!(
+                    "options_json.mode: unknown mode '{other}' (expected 'live' or 'historical')"
+                ),
+            )),
+        }
+    }
+}
+
+fn slot_key_hex(external_nullifier: &[u8; 32], nullifier: &[u8; 32]) -> String {
+    format!(
+        "{}{}",
+        registry_id::bytes_to_hex(external_nullifier),
+        registry_id::bytes_to_hex(nullifier)
+    )
+}
+
+fn parse_timestamp_sec(timestamp: &str) -> Result<u64, ApiError> {
+    timestamp.trim().parse::<u64>().map_err(|_| {
+        ApiError::new(
+            ErrorKind::InvalidArgument,
+            "timestamp must be a Unix-seconds integer",
+        )
+    })
+}
+
+#[cfg(test)]
 pub(crate) fn validate_proof_impl(
     registry_id_raw: &str,
     rln_identifier_hex: &str,
@@ -305,15 +448,17 @@ pub(crate) fn validate_proof_impl(
     timestamp: &str,
     proof_json: &str,
 ) -> Result<serde_json::Value, ApiError> {
-    validate_proof_with(
+    validate_proof_with_options(
         registry_id_raw,
         rln_identifier_hex,
         SignalArg::Raw(signal_hex),
         timestamp,
         proof_json,
+        "",
     )
 }
 
+#[cfg(test)]
 pub(crate) fn validate_proof_with(
     registry_id_raw: &str,
     rln_identifier_hex: &str,
@@ -321,75 +466,415 @@ pub(crate) fn validate_proof_with(
     timestamp: &str,
     proof_json: &str,
 ) -> Result<serde_json::Value, ApiError> {
+    validate_proof_with_options(
+        registry_id_raw,
+        rln_identifier_hex,
+        signal,
+        timestamp,
+        proof_json,
+        "",
+    )
+}
+
+struct ValidationContext<'a> {
+    registry: &'a registry_id::CanonicalRegistryId,
+    tree: &'a dyn TreeSource,
+    rln_identifier: &'a [u8; 32],
+    size: u64,
+    gap: u64,
+    mode: ValidateMode,
+}
+
+pub(crate) fn validate_proof_with_options(
+    registry_id_raw: &str,
+    rln_identifier_hex: &str,
+    signal: SignalArg<'_>,
+    timestamp: &str,
+    proof_json: &str,
+    options_json: &str,
+) -> Result<serde_json::Value, ApiError> {
+    let mode = ValidateMode::parse(options_json)?;
     let (registry, rln_identifier, _) = parse_scope(registry_id_raw, rln_identifier_hex)?;
-    backend_of(&registry)?;
+    let backend = backend_of(&registry)?;
     let (size, gap) = epoch_params_for(&registry.canonical)?;
-    let now_epoch = rate_limit::current_epoch(now_unix(), size);
-    let expected_epoch = epoch_of_timestamp(timestamp, size)?;
     let x = signal.resolve()?;
-    let mut proof_value: serde_json::Value = serde_json::from_str(proof_json)
+    let proof_value: serde_json::Value = serde_json::from_str(proof_json)
         .map_err(|e| ApiError::new(ErrorKind::InvalidArgument, format!("proof_json: {e}")))?;
+    let ctx = ValidationContext {
+        registry: &registry,
+        tree: backend.tree,
+        rln_identifier: &rln_identifier,
+        size,
+        gap,
+        mode,
+    };
+    validate_parsed_proof(&ctx, x, timestamp, proof_value, None, None)
+}
+
+fn validate_parsed_proof(
+    ctx: &ValidationContext<'_>,
+    x: rln_signal::Fr,
+    timestamp: &str,
+    mut proof_value: serde_json::Value,
+    prefetched_roots: Option<&[crate::tree::HistoricalRoot]>,
+    fallback_budget: Option<&mut usize>,
+) -> Result<serde_json::Value, ApiError> {
+    let registry = ctx.registry;
+    let tree = ctx.tree;
+    let rln_identifier = ctx.rln_identifier;
+    let size = ctx.size;
+    let gap = ctx.gap;
+    let mode = ctx.mode;
+    let ts_sec = parse_timestamp_sec(timestamp)?;
+    let expected_epoch = rate_limit::current_epoch(ts_sec, size);
     let derive_external_nullifier =
         proof_value.get("root").is_some() && proof_value.get("external_nullifier").is_none();
     if derive_external_nullifier {
         proof_value["external_nullifier"] = serde_json::Value::String(registry_id::bytes_to_hex(
-            &proof::expected_external_nullifier(expected_epoch, &rln_identifier),
+            &proof::expected_external_nullifier(expected_epoch, rln_identifier),
         ));
     }
     let rlp = proof::RateLimitProof::from_json(&proof_value).map_err(proof_error)?;
-
     let bound = rlp.external_nullifier();
-    if !epoch_binding_holds(
-        rlp.epoch(),
-        &bound,
-        &rln_identifier,
-        expected_epoch,
-        now_epoch,
-        gap,
-    ) {
-        return ok_json(views::VerdictReply::verdict("invalid"));
-    }
 
-    roots::track(&registry);
-    let window = roots::window(&registry.canonical).ok_or_else(|| {
-        ApiError::new(ErrorKind::NotReady, "valid-root window not warm yet; retry")
-    })?;
-    if !window.contains(&rlp.root()) {
-        roots::nudge();
-        return ok_json(views::VerdictReply::verdict("invalid"));
-    }
-    if !proof::verify(&rlp, x, &window).map_err(proof_error)? {
-        return ok_json(views::VerdictReply::verdict("invalid"));
-    }
+    match mode {
+        ValidateMode::Live => {
+            let now_epoch = rate_limit::current_epoch(now_unix(), size);
+            if !epoch_binding_holds(
+                rlp.epoch(),
+                &bound,
+                rln_identifier,
+                expected_epoch,
+                now_epoch,
+                gap,
+            ) {
+                return ok_json(views::VerdictReply::verdict("invalid"));
+            }
 
-    let retain_floor = now_epoch.saturating_sub(gap);
-    let view = match nullifier_log::record_verified(
-        &registry.canonical,
-        size,
-        expected_epoch,
-        rlp.nullifier(),
-        rlp.share_x(),
-        rlp.share_y(),
-        retain_floor,
-    ) {
-        nullifier_log::RecordOutcome::Fresh => views::VerdictReply::verdict("valid"),
-        nullifier_log::RecordOutcome::Duplicate => views::VerdictReply::verdict("duplicate"),
-        nullifier_log::RecordOutcome::BelowFloor => views::VerdictReply::verdict("invalid"),
-        nullifier_log::RecordOutcome::Collision { prior_x, prior_y } => {
-            let recovered_secret = proof::recover_identity_secret_hex(
-                (prior_x, prior_y),
-                (rlp.share_x(), rlp.share_y()),
-            )
-            .map_err(proof_error)?;
-            views::VerdictReply::rate_limit_violation(recovered_secret)
+            roots::track(registry);
+            let window = roots::window(&registry.canonical).ok_or_else(|| {
+                ApiError::new(ErrorKind::NotReady, "valid-root window not warm yet; retry")
+            })?;
+            let slashed = roots::slashed_secrets_for(&registry.canonical);
+            if proof::matches_slashed_secret(&rlp, &slashed) {
+                return ok_json(views::VerdictReply::verdict("invalid"));
+            }
+            if !window.contains(&rlp.root()) {
+                roots::nudge();
+                return ok_json(views::VerdictReply::verdict("invalid"));
+            }
+            if !proof::verify(&rlp, x, &window).map_err(proof_error)? {
+                return ok_json(views::VerdictReply::verdict("invalid"));
+            }
+
+            let retain_floor = now_epoch.saturating_sub(gap);
+            let view = match nullifier_log::record_verified(
+                &registry.canonical,
+                size,
+                expected_epoch,
+                rlp.nullifier(),
+                rlp.share_x(),
+                rlp.share_y(),
+                retain_floor,
+            ) {
+                nullifier_log::RecordOutcome::Fresh => views::VerdictReply::verdict("valid")
+                    .with_slot_key(slot_key_hex(&bound, &rlp.nullifier())),
+                nullifier_log::RecordOutcome::Duplicate => {
+                    views::VerdictReply::verdict("duplicate")
+                }
+                nullifier_log::RecordOutcome::BelowFloor => views::VerdictReply::verdict("invalid"),
+                nullifier_log::RecordOutcome::Collision { prior_x, prior_y } => {
+                    let secret_bytes = proof::recover_identity_secret_bytes(
+                        (prior_x, prior_y),
+                        (rlp.share_x(), rlp.share_y()),
+                    )
+                    .map_err(proof_error)?;
+                    roots::record_slashed_secrets(&registry.canonical, &[secret_bytes]);
+                    views::VerdictReply::rate_limit_violation(registry_id::bytes_to_hex(
+                        &secret_bytes,
+                    ))
+                }
+            };
+            let view = if derive_external_nullifier {
+                view.with_external_nullifier(registry_id::bytes_to_hex(&bound))
+            } else {
+                view
+            };
+            ok_json(view)
         }
-    };
-    let view = if derive_external_nullifier {
-        view.with_external_nullifier(registry_id::bytes_to_hex(&bound))
+        ValidateMode::Historical {
+            tolerance_sec,
+            root_window_size,
+            max_age_sec,
+        } => {
+            let now = now_unix();
+            if ts_sec > now.saturating_add(tolerance_sec)
+                || now.saturating_sub(ts_sec) > max_age_sec
+            {
+                return ok_json(views::VerdictReply::verdict("invalid"));
+            }
+            if rlp.epoch().is_some_and(|e| e != expected_epoch)
+                || proof::expected_external_nullifier(expected_epoch, rln_identifier) != bound
+            {
+                return ok_json(views::VerdictReply::verdict("invalid"));
+            }
+            // Pre-network / pre-Groth16 O(1) check against already-known slashed secrets.
+            let slashed = roots::slashed_secrets_for(&registry.canonical);
+            if proof::matches_slashed_secret(&rlp, &slashed) {
+                return ok_json(views::VerdictReply::verdict("invalid"));
+            }
+            let ts_ms = ts_sec.saturating_mul(1_000);
+            let tol_ms = tolerance_sec.saturating_mul(1_000);
+            let (valid_roots, fetched) = if let Some(hist) = prefetched_roots {
+                (
+                    roots::valid_roots_for_timestamp(
+                        hist,
+                        ts_ms,
+                        tol_ms,
+                        root_window_size as usize,
+                    ),
+                    false,
+                )
+            } else {
+                roots::historical_roots_for_budgeted(
+                    registry,
+                    tree,
+                    ts_ms,
+                    tol_ms,
+                    root_window_size,
+                    fallback_budget,
+                )?
+            };
+            // Re-check against any newly fetched zone-reported slashed secrets.
+            if fetched {
+                let slashed_after = roots::slashed_secrets_for(&registry.canonical);
+                if proof::matches_slashed_secret(&rlp, &slashed_after) {
+                    return ok_json(views::VerdictReply::verdict("invalid"));
+                }
+            }
+            if !valid_roots.contains(&rlp.root()) {
+                return ok_json(views::VerdictReply::verdict("invalid"));
+            }
+            if !proof::verify(&rlp, x, &valid_roots).map_err(proof_error)? {
+                return ok_json(views::VerdictReply::verdict("invalid"));
+            }
+            let slot_key = slot_key_hex(&bound, &rlp.nullifier());
+            let view = views::VerdictReply::verdict("valid").with_historical_fields(
+                slot_key,
+                registry_id::bytes_to_hex(&bound),
+                registry_id::bytes_to_hex(&rlp.nullifier()),
+                registry_id::bytes_to_hex(&rlp.share_x()),
+                registry_id::bytes_to_hex(&rlp.share_y()),
+            );
+            ok_json(view)
+        }
+    }
+}
+
+fn parse_batch_item_timestamp(item: &serde_json::Value) -> Result<String, ApiError> {
+    match item.get("timestamp") {
+        Some(serde_json::Value::String(s)) => Ok(s.clone()),
+        Some(serde_json::Value::Number(n)) => n.as_u64().map(|v| v.to_string()).ok_or_else(|| {
+            ApiError::new(
+                ErrorKind::InvalidArgument,
+                "item.timestamp must be a Unix-seconds integer",
+            )
+        }),
+        _ => Err(ApiError::new(
+            ErrorKind::InvalidArgument,
+            "item.timestamp is required",
+        )),
+    }
+}
+
+fn parse_batch_item(
+    idx: usize,
+    item: &serde_json::Value,
+) -> Result<(String, rln_signal::Fr, serde_json::Value), String> {
+    if !item.is_object() {
+        return Err(format!("items[{idx}] must be an object"));
+    }
+    let ts_str =
+        parse_batch_item_timestamp(item).map_err(|e| format!("items[{idx}]: {}", e.message))?;
+    let x = if let Some(hash_hex) = item
+        .get("signal_hash_hex")
+        .and_then(serde_json::Value::as_str)
+    {
+        SignalArg::Prehashed(hash_hex).resolve()
+    } else if let Some(sig_hex) = item.get("signal_hex").and_then(serde_json::Value::as_str) {
+        SignalArg::Raw(sig_hex).resolve()
     } else {
-        view
+        Err(ApiError::new(
+            ErrorKind::InvalidArgument,
+            "item needs signal_hex or signal_hash_hex",
+        ))
+    }
+    .map_err(|e| format!("items[{idx}]: {}", e.message))?;
+    let proof_value = match (item.get("proof"), item.get("proof_json")) {
+        (Some(serde_json::Value::Object(o)), _) => serde_json::Value::Object(o.clone()),
+        (Some(serde_json::Value::String(s)), _) | (_, Some(serde_json::Value::String(s))) => {
+            serde_json::from_str(s).map_err(|e| format!("items[{idx}].proof: {e}"))?
+        }
+        _ => return Err(format!("items[{idx}] needs proof or proof_json")),
     };
-    ok_json(view)
+    Ok((ts_str, x, proof_value))
+}
+
+pub(crate) fn validate_proofs_batch_impl(
+    registry_id_raw: &str,
+    rln_identifier_hex: &str,
+    items_json: &str,
+    options_json: &str,
+) -> Result<serde_json::Value, ApiError> {
+    let mode = ValidateMode::parse(options_json)?;
+    let (registry, rln_identifier, _) = parse_scope(registry_id_raw, rln_identifier_hex)?;
+    let backend = backend_of(&registry)?;
+    let (size, gap) = epoch_params_for(&registry.canonical)?;
+    let items: Vec<serde_json::Value> = serde_json::from_str(items_json)
+        .map_err(|e| ApiError::new(ErrorKind::InvalidArgument, format!("items_json: {e}")))?;
+    if items.len() > MAX_BATCH_ITEMS {
+        return Err(ApiError::new(
+            ErrorKind::InvalidArgument,
+            format!(
+                "items_json holds {} items, max {MAX_BATCH_ITEMS}",
+                items.len()
+            ),
+        ));
+    }
+
+    // In historical mode, prefetch the covering [min_ts - tol, max_ts + tol] range
+    // in one zone_roots_range call (excluding future and expired timestamps so a
+    // single bogus timestamp cannot blow up or poison the prefetch range).
+    let mut prefetched_roots: Option<Vec<crate::tree::HistoricalRoot>> = None;
+    if let ValidateMode::Historical {
+        tolerance_sec,
+        root_window_size,
+        max_age_sec,
+    } = mode
+    {
+        let now = now_unix();
+        let mut bounds: Option<(u64, u64)> = None;
+        for item in &items {
+            if let Ok(ts_str) = parse_batch_item_timestamp(item) {
+                if let Ok(ts_sec) = parse_timestamp_sec(&ts_str) {
+                    if ts_sec <= now.saturating_add(tolerance_sec)
+                        && now.saturating_sub(ts_sec) <= max_age_sec
+                    {
+                        bounds = Some(match bounds {
+                            None => (ts_sec, ts_sec),
+                            Some((lo, hi)) => (lo.min(ts_sec), hi.max(ts_sec)),
+                        });
+                    }
+                }
+            }
+        }
+        if let Some((min_ts, max_ts)) = bounds {
+            let tol_ms = tolerance_sec.saturating_mul(1_000);
+            let from_ms = min_ts.saturating_mul(1_000).saturating_sub(tol_ms);
+            let to_ms = max_ts.saturating_mul(1_000).saturating_add(tol_ms);
+            let fetch = roots::historical_roots_covering(
+                &registry,
+                backend.tree,
+                from_ms,
+                to_ms,
+                root_window_size,
+            )?;
+            if !fetch.truncated {
+                prefetched_roots = Some(fetch.roots);
+            }
+        }
+    }
+
+    let ctx = ValidationContext {
+        registry: &registry,
+        tree: backend.tree,
+        rln_identifier: &rln_identifier,
+        size,
+        gap,
+        mode,
+    };
+    let mut fallback_budget = MAX_BATCH_FALLBACK_FETCHES;
+    let mut results = Vec::with_capacity(items.len());
+    for (idx, item) in items.into_iter().enumerate() {
+        let (ts_str, x, proof_value) = match parse_batch_item(idx, &item) {
+            Ok(parsed) => parsed,
+            Err(msg) => {
+                results.push(serde_json::json!({
+                    "verdict": "invalid",
+                    "error": msg,
+                }));
+                continue;
+            }
+        };
+        let verdict = match validate_parsed_proof(
+            &ctx,
+            x,
+            &ts_str,
+            proof_value,
+            prefetched_roots.as_deref(),
+            Some(&mut fallback_budget),
+        ) {
+            Ok(v) => v,
+            Err(e) if e.kind == ErrorKind::InvalidArgument => serde_json::json!({
+                "verdict": "invalid",
+                "error": format!("items[{idx}]: {}", e.message),
+            }),
+            Err(e) => return Err(e),
+        };
+        results.push(verdict);
+    }
+    Ok(serde_json::json!({ "results": results }))
+}
+
+pub(crate) fn recover_secret_impl(
+    proof_a_json: &str,
+    proof_b_json: &str,
+) -> Result<serde_json::Value, ApiError> {
+    let val_a: serde_json::Value = serde_json::from_str(proof_a_json)
+        .map_err(|e| ApiError::new(ErrorKind::InvalidArgument, format!("proof_a_json: {e}")))?;
+    let val_b: serde_json::Value = serde_json::from_str(proof_b_json)
+        .map_err(|e| ApiError::new(ErrorKind::InvalidArgument, format!("proof_b_json: {e}")))?;
+    let proof_a = proof::RateLimitProof::from_json(&val_a).map_err(proof_error)?;
+    let proof_b = proof::RateLimitProof::from_json(&val_b).map_err(proof_error)?;
+
+    if proof_a.external_nullifier() != proof_b.external_nullifier()
+        || proof_a.nullifier() != proof_b.nullifier()
+    {
+        return Err(ApiError::new(
+            ErrorKind::InvalidArgument,
+            "proofs do not collide on (external_nullifier, nullifier)",
+        ));
+    }
+    if proof_a.share_x() == proof_b.share_x() {
+        return Err(ApiError::new(
+            ErrorKind::InvalidArgument,
+            "proofs carry the same share_x (duplicate, not a rate-limit violation)",
+        ));
+    }
+    proof::verify_shares_match_nullifier(&proof_a, &proof_b).map_err(proof_error)?;
+    if !proof::verify_proof_stateless(&proof_a).map_err(proof_error)? {
+        return Err(ApiError::new(
+            ErrorKind::InvalidArgument,
+            "proof_a failed Groth16 verification",
+        ));
+    }
+    if !proof::verify_proof_stateless(&proof_b).map_err(proof_error)? {
+        return Err(ApiError::new(
+            ErrorKind::InvalidArgument,
+            "proof_b failed Groth16 verification",
+        ));
+    }
+    let secret_bytes = proof::recover_identity_secret_bytes(
+        (proof_a.share_x(), proof_a.share_y()),
+        (proof_b.share_x(), proof_b.share_y()),
+    )
+    .map_err(proof_error)?;
+    roots::record_local_slashed_secret(secret_bytes);
+    Ok(serde_json::json!({
+        "recovered_secret": registry_id::bytes_to_hex(&secret_bytes),
+        "external_nullifier": registry_id::bytes_to_hex(&proof_a.external_nullifier()),
+        "nullifier": registry_id::bytes_to_hex(&proof_a.nullifier()),
+    }))
 }
 
 pub(crate) fn get_epoch_quota_impl(
@@ -559,7 +1044,8 @@ mod tests {
         roots::set_window_for_test(&canonical, vec![root], now_unix());
         let ok =
             validate_proof_impl(&registry, &rln_id_hex, &signal_hex, &ts, &proof_json).unwrap();
-        assert_eq!(ok, serde_json::json!({ "verdict": "valid" }));
+        assert_eq!(ok["verdict"], "valid");
+        assert_eq!(ok["slot_key"].as_str().map(str::len), Some(128));
 
         let other = registry_id::bytes_to_hex(b"another-signal");
         let bad = validate_proof_impl(&registry, &rln_id_hex, &other, &ts, &proof_json).unwrap();
@@ -596,10 +1082,9 @@ mod tests {
                 &proof_json,
             )
         };
-        assert_eq!(
-            prehashed(&hash_hex).unwrap(),
-            serde_json::json!({ "verdict": "valid" })
-        );
+        let pre_ok = prehashed(&hash_hex).unwrap();
+        assert_eq!(pre_ok["verdict"], "valid");
+        assert_eq!(pre_ok["slot_key"].as_str().map(str::len), Some(128));
         let dup =
             validate_proof_impl(&registry, &rln_id_hex, &signal_hex, &ts, &proof_json).unwrap();
         assert_eq!(dup, serde_json::json!({ "verdict": "duplicate" }));
@@ -766,7 +1251,8 @@ mod tests {
             &within.to_json().to_string(),
         )
         .unwrap();
-        assert_eq!(ok, serde_json::json!({ "verdict": "valid" }));
+        assert_eq!(ok["verdict"], "valid");
+        assert_eq!(ok["slot_key"].as_str().map(str::len), Some(128));
 
         let beyond = proof::generate_for_test(&[7u8; 32], signal, now_epoch - 3, &rln_id);
         roots::set_window_for_test(&registry, vec![beyond.root()], now_unix());
@@ -807,7 +1293,8 @@ mod tests {
         let honest = (now_epoch * 600).to_string();
         let ok =
             validate_proof_impl(&registry, &rln_id_hex, &signal_hex, &honest, &proof_json).unwrap();
-        assert_eq!(ok, serde_json::json!({ "verdict": "valid" }));
+        assert_eq!(ok["verdict"], "valid");
+        assert_eq!(ok["slot_key"].as_str().map(str::len), Some(128));
 
         let bound = proof::generate_for_test(&[7u8; 32], signal, now_epoch - 1, &rln_id);
         roots::set_window_for_test(&registry, vec![bound.root()], now_unix());
@@ -891,7 +1378,8 @@ mod tests {
         let honest = ((now_epoch - 1) * 600).to_string();
         let ok =
             validate_proof_impl(&registry, &rln_id_hex, &signal_hex, &honest, &proof_json).unwrap();
-        assert_eq!(ok, serde_json::json!({ "verdict": "valid" }));
+        assert_eq!(ok["verdict"], "valid");
+        assert_eq!(ok["slot_key"].as_str().map(str::len), Some(128));
 
         start_impl(r#"{"epoch_size_sec": 600}"#).unwrap();
     }
@@ -920,7 +1408,8 @@ mod tests {
             &pa.to_json().to_string(),
         )
         .unwrap();
-        assert_eq!(first, serde_json::json!({ "verdict": "valid" }));
+        assert_eq!(first["verdict"], "valid");
+        assert_eq!(first["slot_key"].as_str().map(str::len), Some(128));
 
         let sig_b = registry_id::bytes_to_hex(b"sig-B");
         let second = validate_proof_impl(
@@ -957,7 +1446,8 @@ mod tests {
         let proof_json = p.to_json().to_string();
 
         let first = validate_proof_impl(&registry, &rln_id_hex, &sig, &ts, &proof_json).unwrap();
-        assert_eq!(first, serde_json::json!({ "verdict": "valid" }));
+        assert_eq!(first["verdict"], "valid");
+        assert_eq!(first["slot_key"].as_str().map(str::len), Some(128));
 
         let second = validate_proof_impl(&registry, &rln_id_hex, &sig, &ts, &proof_json).unwrap();
         assert_eq!(second["verdict"], serde_json::json!("duplicate"));
@@ -990,7 +1480,8 @@ mod tests {
 
         let correct = registry_id::bytes_to_hex(b"correct-sig");
         let ok = validate_proof_impl(&registry, &rln_id_hex, &correct, &ts, &proof_json).unwrap();
-        assert_eq!(ok, serde_json::json!({ "verdict": "valid" }));
+        assert_eq!(ok["verdict"], "valid");
+        assert_eq!(ok["slot_key"].as_str().map(str::len), Some(128));
 
         start_impl(r#"{"epoch_size_sec": 600}"#).unwrap();
     }
@@ -1317,7 +1808,8 @@ mod tests {
         let proof_json = out.to_string();
 
         let raw = validate_proof_impl(&reg, &rln_id_hex, &signal_hex, &ts, &proof_json).unwrap();
-        assert_eq!(raw, serde_json::json!({ "verdict": "valid" }));
+        assert_eq!(raw["verdict"], "valid");
+        assert_eq!(raw["slot_key"].as_str().map(str::len), Some(128));
         let pre = validate_proof_with(
             &reg,
             &rln_id_hex,
@@ -1659,7 +2151,8 @@ mod tests {
             &old_proof.to_json().to_string(),
         )
         .unwrap();
-        assert_eq!(seeded, serde_json::json!({ "verdict": "valid" }));
+        assert_eq!(seeded["verdict"], "valid");
+        assert_eq!(seeded["slot_key"].as_str().map(str::len), Some(128));
 
         start_impl(r#"{"epoch_size_sec": 600, "max_epoch_gap": 1}"#).unwrap();
         let cur_epoch = rate_limit::current_epoch(now_unix(), epoch_size().unwrap());
@@ -1674,7 +2167,8 @@ mod tests {
             &cur_proof.to_json().to_string(),
         )
         .unwrap();
-        assert_eq!(first, serde_json::json!({ "verdict": "valid" }));
+        assert_eq!(first["verdict"], "valid");
+        assert_eq!(first["slot_key"].as_str().map(str::len), Some(128));
 
         start_impl(r#"{"epoch_size_sec": 600, "max_epoch_gap": 3}"#).unwrap();
         roots::set_window_for_test(&registry, vec![old_proof.root()], now_unix());
@@ -1892,10 +2386,10 @@ mod tests {
             "the window the root was checked in"
         );
         let proof_json = out.to_string();
-        assert_eq!(
-            validate_proof_impl(registry, &opened.rln_id_hex, "aa", &ts, &proof_json).unwrap(),
-            serde_json::json!({ "verdict": "valid" })
-        );
+        let valid =
+            validate_proof_impl(registry, &opened.rln_id_hex, "aa", &ts, &proof_json).unwrap();
+        assert_eq!(valid["verdict"], "valid");
+        assert_eq!(valid["slot_key"].as_str().map(str::len), Some(128));
         assert_eq!(
             validate_proof_impl(registry, &opened.rln_id_hex, "ab", &ts, &proof_json).unwrap(),
             serde_json::json!({ "verdict": "invalid" })
@@ -1910,6 +2404,665 @@ mod tests {
         );
 
         close_membership(&opened);
+        crate::stop_impl().unwrap();
+        crate::worker::reset_for_test();
+    }
+
+    #[test]
+    fn historical_mode_batch_prefetch_recover_secret_and_slashed_rejection() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use crate::provider::fake::{FakePayer, FakeRegistry};
+        use crate::provider::Backend;
+        use crate::tree::{
+            HistoricalRoot, HistoricalRootsReply, MerkleProof, TreeSource, ZoneRoot,
+        };
+
+        struct HistFakeTree {
+            calls: AtomicUsize,
+            reply: HistoricalRootsReply,
+        }
+
+        impl TreeSource for HistFakeTree {
+            fn roots(
+                &self,
+                _: &registry_id::CanonicalRegistryId,
+            ) -> Result<Vec<ZoneRoot>, ApiError> {
+                Ok(Vec::new())
+            }
+            fn merkle_proof(
+                &self,
+                _: &registry_id::CanonicalRegistryId,
+                _: u64,
+            ) -> Result<MerkleProof, ApiError> {
+                Err(ApiError::new(ErrorKind::NotReady, "unused"))
+            }
+            fn roots_in_range(
+                &self,
+                _: &registry_id::CanonicalRegistryId,
+                _: u64,
+                _: u64,
+                _: u32,
+            ) -> Result<HistoricalRootsReply, ApiError> {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                Ok(self.reply.clone())
+            }
+        }
+
+        let _serial = crate::lock(&TEST_GLOBAL_LOCK);
+        crate::config::reset_config_for_test();
+        roots::clear_historical_and_slashed_for_test();
+
+        let registry =
+            "fakens:hist:0000000000000000000000000000000000000000000000000000000000000042";
+        crate::start_impl(
+            &serde_json::json!({
+                "epoch_size_sec": 60,
+                "max_epoch_gap": 1,
+                "provision": false,
+                "registries": [registry],
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let rln_id = [0x42u8; 32];
+        let rln_id_hex = registry_id::bytes_to_hex(&rln_id);
+        let now = now_unix();
+        // 1 hour ago: far outside live max_epoch_gap=1, well within max_age_sec=172800.
+        let t_msg = now - 3600;
+        let t_msg_ms = t_msg * 1_000;
+        let epoch_msg = rate_limit::current_epoch(t_msg, 60);
+
+        let seed_honest = [0x11u8; 32];
+        let seed_slashed = [0x22u8; 32];
+        let (_, slashed_secret_hex) = proof::identity_for_test(&seed_slashed);
+        let slashed_secret = registry_id::hex_to_bytes32(&slashed_secret_hex).unwrap();
+
+        let proof_honest =
+            proof::generate_for_test(&seed_honest, b"hist-msg-1", epoch_msg, &rln_id);
+        let proof_honest_2 =
+            proof::generate_for_test(&seed_honest, b"hist-msg-2", epoch_msg, &rln_id);
+        let proof_slashed =
+            proof::generate_for_test(&seed_slashed, b"slashed-msg", epoch_msg, &rln_id);
+        let root_ok = proof_honest.root();
+        let root_removed_before = [0x99u8; 32];
+
+        // 1. Valid historical proof, expired/removed AFTER send still valid,
+        //    removal INSIDE skew band [t_msg - 20s, t_msg + 20s] still accepts root_ok,
+        //    zone-reported slashed_secrets rejects proof_slashed pre-Groth16.
+        let fake_tree: &'static HistFakeTree = Box::leak(Box::new(HistFakeTree {
+            calls: AtomicUsize::new(0),
+            reply: HistoricalRootsReply {
+                roots: vec![
+                    // Removal AFTER T_msg + tol -> must not invalidate root_ok.
+                    HistoricalRoot {
+                        root: [0xEE; 32],
+                        to_lez_block_id: 30,
+                        from_timestamp_ms: t_msg_ms + 60_000,
+                        to_timestamp_ms: t_msg_ms + 120_000,
+                        has_removal: true,
+                        finalized: true,
+                    },
+                    // Removal INSIDE skew band [t_msg - 20s, t_msg + 20s] -> must not cut off root_ok.
+                    HistoricalRoot {
+                        root: [0xDD; 32],
+                        to_lez_block_id: 20,
+                        from_timestamp_ms: t_msg_ms + 5_000,
+                        to_timestamp_ms: t_msg_ms + 60_000,
+                        has_removal: true,
+                        finalized: true,
+                    },
+                    // root_ok active at T_msg.
+                    HistoricalRoot {
+                        root: root_ok,
+                        to_lez_block_id: 10,
+                        from_timestamp_ms: t_msg_ms - 10_000,
+                        to_timestamp_ms: t_msg_ms + 5_000,
+                        has_removal: false,
+                        finalized: true,
+                    },
+                    // Removal strictly BEFORE T_msg - 20s -> cuts off root_removed_before.
+                    HistoricalRoot {
+                        root: [0xCC; 32],
+                        to_lez_block_id: 5,
+                        from_timestamp_ms: t_msg_ms - 120_000,
+                        to_timestamp_ms: t_msg_ms - 60_000,
+                        has_removal: true,
+                        finalized: true,
+                    },
+                    HistoricalRoot {
+                        root: root_removed_before,
+                        to_lez_block_id: 1,
+                        from_timestamp_ms: t_msg_ms - 240_000,
+                        to_timestamp_ms: t_msg_ms - 120_000,
+                        has_removal: false,
+                        finalized: true,
+                    },
+                ],
+                truncated: false,
+                slashed_secrets: vec![slashed_secret],
+                head_timestamp_ms: Some(now * 1_000),
+            },
+        }));
+        crate::test_support::install_backend(Backend {
+            tree: fake_tree,
+            registry: Box::leak(Box::new(FakeRegistry::default())),
+            payer: Box::leak(Box::new(FakePayer::default())),
+        });
+
+        let hist_opts = r#"{"mode":"historical","tolerance_sec":20,"root_window_size":5}"#;
+        let ts_str = t_msg.to_string();
+
+        // Batch of 2 items prefetches once (1 zone_roots_range call total).
+        let items = serde_json::json!([
+            {
+                "signal_hex": registry_id::bytes_to_hex(b"hist-msg-1"),
+                "timestamp": ts_str,
+                "proof": proof_honest.to_json(),
+            },
+            {
+                "signal_hex": registry_id::bytes_to_hex(b"slashed-msg"),
+                "timestamp": ts_str,
+                "proof": proof_slashed.to_json(),
+            }
+        ]);
+        let batch =
+            validate_proofs_batch_impl(registry, &rln_id_hex, &items.to_string(), hist_opts)
+                .unwrap();
+        assert_eq!(fake_tree.calls.load(Ordering::SeqCst), 1, "single prefetch");
+        let results = batch["results"].as_array().unwrap();
+        assert_eq!(results[0]["verdict"], "valid");
+        assert_eq!(results[0]["slot_key"].as_str().map(str::len), Some(128));
+        assert!(results[0]["external_nullifier"].is_string());
+        assert!(results[0]["nullifier"].is_string());
+        assert!(results[0]["share_x"].is_string());
+        assert!(results[0]["share_y"].is_string());
+        assert_eq!(
+            results[1]["verdict"], "invalid",
+            "zone-reported slashed_secret rejected pre-Groth16"
+        );
+
+        // max_age_sec guard rejects too-old proof without hitting zone.
+        let calls_before = fake_tree.calls.load(Ordering::SeqCst);
+        let too_old = validate_proof_with_options(
+            registry,
+            &rln_id_hex,
+            SignalArg::Raw(&registry_id::bytes_to_hex(b"hist-msg-1")),
+            &ts_str,
+            &proof_honest.to_json().to_string(),
+            r#"{"mode":"historical","max_age_sec":60}"#,
+        )
+        .unwrap();
+        assert_eq!(too_old["verdict"], "invalid");
+        assert_eq!(fake_tree.calls.load(Ordering::SeqCst), calls_before);
+
+        // recover_secret recovers honest secret from colliding shares and bans it locally.
+        let (_, honest_secret_hex) = proof::identity_for_test(&seed_honest);
+        let recovered = recover_secret_impl(
+            &proof_honest.to_json().to_string(),
+            &proof_honest_2.to_json().to_string(),
+        )
+        .unwrap();
+        assert_eq!(recovered["recovered_secret"], honest_secret_hex);
+
+        // Same-share duplicate is refused by recover_secret.
+        assert_eq!(
+            recover_secret_impl(
+                &proof_honest.to_json().to_string(),
+                &proof_honest.to_json().to_string(),
+            )
+            .unwrap_err()
+            .kind,
+            ErrorKind::InvalidArgument
+        );
+
+        // Subsequent proof from locally recovered secret is now rejected pre-Groth16.
+        let now_banned = validate_proof_with_options(
+            registry,
+            &rln_id_hex,
+            SignalArg::Raw(&registry_id::bytes_to_hex(b"hist-msg-1")),
+            &ts_str,
+            &proof_honest.to_json().to_string(),
+            hist_opts,
+        )
+        .unwrap();
+        assert_eq!(now_banned["verdict"], "invalid");
+
+        *crate::lock(&crate::test_support::INSTALLED_BACKEND) = None;
+        roots::clear_historical_and_slashed_for_test();
+        crate::stop_impl().unwrap();
+        crate::worker::reset_for_test();
+    }
+
+    #[test]
+    fn validate_mode_parse_rejects_bad_types_unknown_keys_and_out_of_bounds() {
+        assert_eq!(ValidateMode::parse("").unwrap(), ValidateMode::Live);
+        assert_eq!(
+            ValidateMode::parse(r#"{"mode":"live"}"#).unwrap(),
+            ValidateMode::Live
+        );
+        assert_eq!(
+            ValidateMode::parse(r#"{"mode":null}"#).unwrap(),
+            ValidateMode::Live
+        );
+        assert_eq!(
+            ValidateMode::parse(
+                r#"{"mode":"historical","tolerance_sec":3600,"root_window_size":64,"max_age_sec":2592000}"#
+            )
+            .unwrap(),
+            ValidateMode::Historical {
+                tolerance_sec: 3_600,
+                root_window_size: 64,
+                max_age_sec: 30 * 86_400,
+            }
+        );
+
+        for bad in [
+            r#"{"mode":123}"#,
+            r#"{"mode":true}"#,
+            r#"{"mode":[]}"#,
+            r#"{"mode":"bogus"}"#,
+            r#"{"mode":"live","tolerance_sec":20}"#,
+            r#"{"tolerance_sec":20}"#,
+            r#"{"mode":"live","extra":1}"#,
+            r#"{"mode":"historical","extra":1}"#,
+            r#"{"mode":"historical","tolerance_sec":3601}"#,
+            r#"{"mode":"historical","max_age_sec":2592001}"#,
+            r#"{"mode":"historical","root_window_size":0}"#,
+            r#"{"mode":"historical","root_window_size":65}"#,
+        ] {
+            let err = ValidateMode::parse(bad).unwrap_err();
+            assert_eq!(err.kind, ErrorKind::InvalidArgument, "should reject {bad}");
+        }
+    }
+
+    #[test]
+    fn historical_future_timestamps_rejected_and_excluded_from_batch_prefetch() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Mutex;
+
+        use crate::provider::fake::{FakePayer, FakeRegistry};
+        use crate::provider::Backend;
+        use crate::tree::{
+            HistoricalRoot, HistoricalRootsReply, MerkleProof, TreeSource, ZoneRoot,
+        };
+
+        struct RecordingHistTree {
+            calls: AtomicUsize,
+            ranges: Mutex<Vec<(u64, u64)>>,
+            reply: HistoricalRootsReply,
+        }
+
+        impl TreeSource for RecordingHistTree {
+            fn roots(
+                &self,
+                _: &registry_id::CanonicalRegistryId,
+            ) -> Result<Vec<ZoneRoot>, ApiError> {
+                Ok(Vec::new())
+            }
+            fn merkle_proof(
+                &self,
+                _: &registry_id::CanonicalRegistryId,
+                _: u64,
+            ) -> Result<MerkleProof, ApiError> {
+                Err(ApiError::new(ErrorKind::NotReady, "unused"))
+            }
+            fn roots_in_range(
+                &self,
+                _: &registry_id::CanonicalRegistryId,
+                from_ms: u64,
+                to_ms: u64,
+                _: u32,
+            ) -> Result<HistoricalRootsReply, ApiError> {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                crate::util::lock(&self.ranges).push((from_ms, to_ms));
+                Ok(self.reply.clone())
+            }
+        }
+
+        let _serial = crate::lock(&TEST_GLOBAL_LOCK);
+        crate::config::reset_config_for_test();
+        roots::clear_historical_and_slashed_for_test();
+
+        let registry =
+            "fakens:hist:0000000000000000000000000000000000000000000000000000000000000043";
+        crate::start_impl(
+            &serde_json::json!({
+                "epoch_size_sec": 600,
+                "max_epoch_gap": 1,
+                "provision": false,
+                "registries": [registry],
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let rln_id = [0x43u8; 32];
+        let rln_id_hex = registry_id::bytes_to_hex(&rln_id);
+        let now = now_unix();
+        let t_past = now - 3600;
+        let t_past_ms = t_past * 1_000;
+        let epoch_past = rate_limit::current_epoch(t_past, 600);
+
+        let seed = [0x33u8; 32];
+        let proof_past = proof::generate_for_test(&seed, b"past-ok", epoch_past, &rln_id);
+        // Compute future timestamp after proof_past generation and choose an epoch
+        // large enough (600s) that proof_future stays valid across debug proving time.
+        let t_future_approx = now_unix() + 20 + 10;
+        let epoch_future = rate_limit::current_epoch(t_future_approx, 600);
+        let proof_future = proof::generate_for_test(&seed, b"future-msg", epoch_future, &rln_id);
+        let t_future = now_unix() + 20 + 10;
+
+        let tree: &'static RecordingHistTree = Box::leak(Box::new(RecordingHistTree {
+            calls: AtomicUsize::new(0),
+            ranges: Mutex::new(Vec::new()),
+            reply: HistoricalRootsReply {
+                roots: vec![HistoricalRoot {
+                    root: proof_past.root(),
+                    to_lez_block_id: 10,
+                    from_timestamp_ms: t_past_ms - 10_000,
+                    to_timestamp_ms: t_past_ms + 10_000,
+                    has_removal: false,
+                    finalized: true,
+                }],
+                truncated: false,
+                slashed_secrets: Vec::new(),
+                head_timestamp_ms: Some(now * 1_000),
+            },
+        }));
+        crate::test_support::install_backend(Backend {
+            tree,
+            registry: Box::leak(Box::new(FakeRegistry::default())),
+            payer: Box::leak(Box::new(FakePayer::default())),
+        });
+
+        let hist_opts = r#"{"mode":"historical","tolerance_sec":20,"root_window_size":5}"#;
+
+        // Single validation rejects both near-future (now + tol + 10) and u64::MAX without RPC/caching.
+        for bad_ts in [t_future.to_string(), u64::MAX.to_string()] {
+            let res = validate_proof_with_options(
+                registry,
+                &rln_id_hex,
+                SignalArg::Raw(&registry_id::bytes_to_hex(b"future-msg")),
+                &bad_ts,
+                &proof_future.to_json().to_string(),
+                hist_opts,
+            )
+            .unwrap();
+            assert_eq!(res["verdict"], "invalid", "ts={bad_ts}");
+        }
+        assert_eq!(tree.calls.load(Ordering::SeqCst), 0);
+        assert_eq!(roots::hist_cache_len_for_test(), 0);
+
+        // Batch containing valid past item + u64::MAX + future item prefetches ONLY the past item's range.
+        let items = serde_json::json!([
+            {
+                "signal_hex": registry_id::bytes_to_hex(b"past-ok"),
+                "timestamp": t_past.to_string(),
+                "proof": proof_past.to_json(),
+            },
+            {
+                "signal_hex": registry_id::bytes_to_hex(b"future-msg"),
+                "timestamp": u64::MAX.to_string(),
+                "proof": proof_future.to_json(),
+            },
+            {
+                "signal_hex": registry_id::bytes_to_hex(b"future-msg"),
+                "timestamp": t_future.to_string(),
+                "proof": proof_future.to_json(),
+            }
+        ]);
+        let batch =
+            validate_proofs_batch_impl(registry, &rln_id_hex, &items.to_string(), hist_opts)
+                .unwrap();
+        let results = batch["results"].as_array().unwrap();
+        assert_eq!(results.len(), 3);
+        assert_eq!(results[0]["verdict"], "valid");
+        assert_eq!(results[1]["verdict"], "invalid");
+        assert_eq!(results[2]["verdict"], "invalid");
+        assert_eq!(tree.calls.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            *crate::util::lock(&tree.ranges),
+            vec![(t_past_ms - 20_000, t_past_ms + 20_000)]
+        );
+
+        *crate::lock(&crate::test_support::INSTALLED_BACKEND) = None;
+        roots::clear_historical_and_slashed_for_test();
+        crate::stop_impl().unwrap();
+        crate::worker::reset_for_test();
+    }
+
+    #[test]
+    fn recover_secret_rejects_forged_or_inconsistent_proofs_without_poisoning_slashed() {
+        let _serial = crate::lock(&TEST_GLOBAL_LOCK);
+        roots::clear_historical_and_slashed_for_test();
+
+        let rln_id = [0x55u8; 32];
+        let epoch = 100u64;
+        let seed_victim = [0x77u8; 32];
+        let (_, victim_secret_hex) = proof::identity_for_test(&seed_victim);
+        let victim_secret = registry_id::hex_to_bytes32(&victim_secret_hex).unwrap();
+
+        // Build two real proofs for the victim to extract valid Groth16 bytes and valid shares.
+        let p1 = proof::generate_for_test(&seed_victim, b"msg-a", epoch, &rln_id);
+        let p2 = proof::generate_for_test(&seed_victim, b"msg-b", epoch, &rln_id);
+
+        // Case 1: Tamper with proof_b's shares so a_1 doesn't hash to nullifier.
+        let mut bad_shares = p2.to_json();
+        bad_shares["share_y"] = serde_json::json!(format!("01{}", "00".repeat(31)));
+        let err =
+            recover_secret_impl(&p1.to_json().to_string(), &bad_shares.to_string()).unwrap_err();
+        assert_eq!(err.kind, ErrorKind::InvalidArgument);
+        assert!(
+            roots::slashed_secrets_for("any").is_empty(),
+            "inconsistent shares must not pollute SLASHED_SECRETS.local"
+        );
+
+        // Case 2: Valid (share_x, share_y, nullifier) equation (passes share/nullifier check!)
+        // paired with a forged Groth16 proof (swapped proof bytes from p1 onto p2's public values).
+        let mut forged_p2 = p2.to_json();
+        forged_p2["proof"] = p1.to_json()["proof"].clone();
+        let err =
+            recover_secret_impl(&p1.to_json().to_string(), &forged_p2.to_string()).unwrap_err();
+        assert_eq!(err.kind, ErrorKind::InvalidArgument);
+        assert!(
+            err.message.contains("Groth16"),
+            "unexpected error: {}",
+            err.message
+        );
+        assert!(
+            roots::slashed_secrets_for("any").is_empty(),
+            "forged Groth16 proof must not pollute SLASHED_SECRETS.local"
+        );
+
+        // Case 3: Both proofs genuinely valid -> succeeds and records victim_secret.
+        let ok = recover_secret_impl(&p1.to_json().to_string(), &p2.to_json().to_string())
+            .expect("genuine colliding proofs recover secret");
+        assert_eq!(ok["recovered_secret"], victim_secret_hex);
+        assert!(roots::slashed_secrets_for("any").contains(&victim_secret));
+
+        roots::clear_historical_and_slashed_for_test();
+    }
+
+    #[test]
+    fn batch_returns_per_item_errors_in_live_and_historical_and_caps_truncated_fallbacks() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use crate::provider::fake::{FakePayer, FakeRegistry};
+        use crate::provider::Backend;
+        use crate::tree::{
+            HistoricalRoot, HistoricalRootsReply, MerkleProof, TreeSource, ZoneRoot,
+        };
+
+        struct TruncatedFakeTree {
+            calls: AtomicUsize,
+            root: [u8; 32],
+            base_ts_ms: u64,
+        }
+
+        impl TreeSource for TruncatedFakeTree {
+            fn roots(
+                &self,
+                _: &registry_id::CanonicalRegistryId,
+            ) -> Result<Vec<ZoneRoot>, ApiError> {
+                Ok(Vec::new())
+            }
+            fn merkle_proof(
+                &self,
+                _: &registry_id::CanonicalRegistryId,
+                _: u64,
+            ) -> Result<MerkleProof, ApiError> {
+                Err(ApiError::new(ErrorKind::NotReady, "unused"))
+            }
+            fn roots_in_range(
+                &self,
+                _: &registry_id::CanonicalRegistryId,
+                _: u64,
+                _: u64,
+                _: u32,
+            ) -> Result<HistoricalRootsReply, ApiError> {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                Ok(HistoricalRootsReply {
+                    roots: vec![HistoricalRoot {
+                        root: self.root,
+                        to_lez_block_id: 1,
+                        from_timestamp_ms: self.base_ts_ms.saturating_sub(600_000),
+                        to_timestamp_ms: self.base_ts_ms.saturating_add(600_000),
+                        has_removal: false,
+                        finalized: true,
+                    }],
+                    truncated: true,
+                    slashed_secrets: Vec::new(),
+                    head_timestamp_ms: Some(self.base_ts_ms.saturating_add(1_000_000)),
+                })
+            }
+        }
+
+        let _serial = crate::lock(&TEST_GLOBAL_LOCK);
+        crate::config::reset_config_for_test();
+        nullifier_log::reset_for_test();
+        roots::clear_historical_and_slashed_for_test();
+
+        let registry =
+            "fakens:hist:0000000000000000000000000000000000000000000000000000000000000044";
+        crate::start_impl(
+            &serde_json::json!({
+                "epoch_size_sec": 60,
+                "max_epoch_gap": 2,
+                "provision": false,
+                "registries": [registry],
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let rln_id = [0x44u8; 32];
+        let rln_id_hex = registry_id::bytes_to_hex(&rln_id);
+        let now = now_unix();
+        let now_epoch = rate_limit::current_epoch(now, 60);
+        let live_proof = proof::generate_for_test(&[0x61u8; 32], b"live-ok", now_epoch, &rln_id);
+        let t_past = now - 3600;
+        let past_epoch = rate_limit::current_epoch(t_past, 60);
+        let hist_proof = proof::generate_for_test(&[0x62u8; 32], b"hist-ok", past_epoch, &rln_id);
+        let trunc_tree: &'static TruncatedFakeTree = Box::leak(Box::new(TruncatedFakeTree {
+            calls: AtomicUsize::new(0),
+            root: hist_proof.root(),
+            base_ts_ms: t_past * 1_000,
+        }));
+        crate::test_support::install_backend(Backend {
+            tree: trunc_tree,
+            registry: Box::leak(Box::new(FakeRegistry::default())),
+            payer: Box::leak(Box::new(FakePayer::default())),
+        });
+        roots::set_window_for_test(registry, vec![live_proof.root()], now_unix());
+
+        // Live mode: valid item + malformed items return per-item results without aborting.
+        let live_items = serde_json::json!([
+            {
+                "signal_hex": registry_id::bytes_to_hex(b"live-ok"),
+                "timestamp": now.to_string(),
+                "proof": live_proof.to_json(),
+            },
+            {
+                "signal_hex": "not-valid-hex!",
+                "timestamp": now.to_string(),
+                "proof": live_proof.to_json(),
+            },
+            {
+                "signal_hex": registry_id::bytes_to_hex(b"live-ok"),
+                "timestamp": "not-a-number",
+                "proof": live_proof.to_json(),
+            },
+            {
+                "signal_hex": registry_id::bytes_to_hex(b"live-ok"),
+                "timestamp": now.to_string(),
+                "proof": {"proof": "zz"},
+            },
+            42
+        ]);
+        let live_batch =
+            validate_proofs_batch_impl(registry, &rln_id_hex, &live_items.to_string(), "").unwrap();
+        let live_res = live_batch["results"].as_array().unwrap();
+        assert_eq!(live_res.len(), 5);
+        assert_eq!(live_res[0]["verdict"], "valid");
+        for item in &live_res[1..] {
+            assert_eq!(item["verdict"], "invalid");
+            assert!(item["error"].is_string(), "expected error string in {item}");
+        }
+
+        // Historical mode: mixed valid + malformed returns per-item results,
+        // and truncated prefetch caps per-batch fallback RPCs at MAX_BATCH_FALLBACK_FETCHES.
+        let hist_opts = r#"{"mode":"historical","tolerance_sec":20,"root_window_size":5}"#;
+        let mixed_hist = serde_json::json!([
+            {
+                "signal_hex": registry_id::bytes_to_hex(b"hist-ok"),
+                "timestamp": t_past.to_string(),
+                "proof": hist_proof.to_json(),
+            },
+            {
+                "signal_hex": registry_id::bytes_to_hex(b"hist-ok"),
+                "timestamp": t_past.to_string(),
+                "proof_json": "{broken",
+            }
+        ]);
+        let hist_batch =
+            validate_proofs_batch_impl(registry, &rln_id_hex, &mixed_hist.to_string(), hist_opts)
+                .unwrap();
+        let hist_res = hist_batch["results"].as_array().unwrap();
+        assert_eq!(hist_res.len(), 2);
+        assert_eq!(hist_res[0]["verdict"], "valid");
+        assert_eq!(hist_res[1]["verdict"], "invalid");
+        assert!(hist_res[1]["error"].is_string());
+
+        // Now send MAX_BATCH_FALLBACK_FETCHES + 4 items against a truncated zone:
+        // prefetch (1) + MAX_BATCH_FALLBACK_FETCHES fallbacks, then NotReady.
+        trunc_tree.calls.store(0, Ordering::SeqCst);
+        let many_items: Vec<serde_json::Value> = (0..(MAX_BATCH_FALLBACK_FETCHES + 4))
+            .map(|_| {
+                serde_json::json!({
+                    "signal_hex": registry_id::bytes_to_hex(b"hist-ok"),
+                    "timestamp": t_past.to_string(),
+                    "proof": hist_proof.to_json(),
+                })
+            })
+            .collect();
+        let err = validate_proofs_batch_impl(
+            registry,
+            &rln_id_hex,
+            &serde_json::Value::Array(many_items).to_string(),
+            hist_opts,
+        )
+        .unwrap_err();
+        assert_eq!(err.kind, ErrorKind::NotReady);
+        assert_eq!(
+            trunc_tree.calls.load(Ordering::SeqCst),
+            1 + MAX_BATCH_FALLBACK_FETCHES
+        );
+
+        *crate::lock(&crate::test_support::INSTALLED_BACKEND) = None;
+        nullifier_log::reset_for_test();
+        roots::clear_historical_and_slashed_for_test();
         crate::stop_impl().unwrap();
         crate::worker::reset_for_test();
     }

@@ -12,18 +12,38 @@
     logos-module-builder.url = "github:logos-co/logos-module-builder";
     rln_lez_module.url = "github:logos-co/logos-rln-lez-module";
     membership_allocation_client_module.url = "github:logos-co/logos-membership-allocation-client-module";
+    libp2p_module.url = "git+https://github.com/logos-co/logos-libp2p-module?ref=refs/tags/v1.1.1";
   };
 
-  outputs = inputs@{ self, logos-module-builder, ... }:
+  outputs = inputs@{ self, logos-module-builder, libp2p_module, ... }:
     let
       nixpkgs = logos-module-builder.inputs.nixpkgs;
-      systems = [ "aarch64-darwin" "x86_64-darwin" "aarch64-linux" "x86_64-linux" "x86_64-windows" ];
+      systems = [ "aarch64-darwin" "x86_64-darwin" "aarch64-linux" "x86_64-linux" ];
       forAllSystems = fn: nixpkgs.lib.genAttrs systems fn;
+
+      libp2pInputs = {
+        packages = forAllSystems (system: {
+          cbind = libp2p_module.inputs.libp2p.packages.${system}.cbind.overrideAttrs (old: {
+            buildPhase = builtins.replaceStrings
+              [ "--threads:on --opt:size --noMain --mm:refc --d:metrics" ]
+              [ "--threads:on --opt:size --noMain --mm:refc --d:metrics -d:chronicles_runtime_filtering=on" ]
+              old.buildPhase;
+          });
+        });
+      };
+
+      externalLibInputs = {
+        libp2p = {
+          input = libp2pInputs;
+          packages.default = "cbind";
+        };
+      };
 
       module = logos-module-builder.lib.mkLogosModule {
         src = ./.;
         configFile = ./metadata.json;
         flakeInputs = inputs;
+        inherit externalLibInputs;
       };
     in
     {
@@ -43,9 +63,14 @@
           };
         in m // {
           rln_module = m.default;
-        } // nixpkgs.lib.optionalAttrs (system != "x86_64-windows") {
           rln-signal = rlnSignal;
-        });
+        }) // {
+        # Windows exposes only the LIDL contract; the embedded nim-libp2p zone client
+        # builds on Darwin/Linux only (matching logos-libp2p-module).
+        x86_64-windows = {
+          inherit (module.packages.x86_64-windows) lidl;
+        };
+      };
 
       inherit (module) config;
 

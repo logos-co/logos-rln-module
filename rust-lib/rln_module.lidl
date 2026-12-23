@@ -155,11 +155,16 @@ module rln_module {
   }
   ; validate_proof's reply. external_nullifier is present when a decomposed
   ; proof omitted it and the reconstructed proof passed cryptographic
-  ; validation. recovered_secret is present only for the
-  ; "rate_limit_violation" verdict.
+  ; validation, or in historical mode. recovered_secret is present only for the
+  ; "rate_limit_violation" verdict. slot_key is present on valid verdicts;
+  ; nullifier, share_x, and share_y are present in historical mode.
   type VerificationResult {
     ? external_nullifier: tstr
+    ? nullifier: tstr
     ? recovered_secret: tstr
+    ? share_x: tstr
+    ? share_y: tstr
+    ? slot_key: tstr
     verdict: tstr
   }
 
@@ -425,7 +430,14 @@ module rln_module {
   ; rate-limited out-of-band refresh — a just-published root (a freshly
   ; activated membership's first proofs) typically validates on the
   ; caller's next retry rather than after a full refresh interval.
-  method validate_proof(registry_id: tstr, rln_identifier_hex: tstr, signal_hex: tstr, timestamp: tstr, proof_json: tstr) -> result
+  ; options_json: "" or "{}" or {"mode":"live"} uses the live hot path
+  ; (now ± max_epoch_gap, warm 5-root window, live nullifier_log, plus opaque
+  ; slot_key on valid verdicts). {"mode":"historical", "tolerance_sec"?: 20,
+  ; "root_window_size"?: 5, "max_age_sec"?: 172800} validates against
+  ; timestamp-anchored historical roots from zone_roots_range, skips the live
+  ; nullifier_log, rejects known slashed_secrets before Groth16, and returns
+  ; slot_key + (external_nullifier, nullifier, share_x, share_y) on valid.
+  method validate_proof(registry_id: tstr, rln_identifier_hex: tstr, signal_hex: tstr, timestamp: tstr, proof_json: tstr, options_json: tstr) -> result
 
   ; generate_proof over a PRE-HASHED signal — a wire extension beyond the
   ; spec's generate_proof(scope, Bytes signal, …) for consumers that would
@@ -447,7 +459,21 @@ module rln_module {
   ; semantics — is validate_proof's. The two validate methods are
   ; interchangeable over the same proof: either accepts a proof the other
   ; (or either generate method) produced.
-  method validate_proof_prehashed(registry_id: tstr, rln_identifier_hex: tstr, signal_hash_hex: tstr, timestamp: tstr, proof_json: tstr) -> result
+  method validate_proof_prehashed(registry_id: tstr, rln_identifier_hex: tstr, signal_hash_hex: tstr, timestamp: tstr, proof_json: tstr, options_json: tstr) -> result
+
+  ; Validate a batch of proofs for one (registry_id, rln_identifier_hex) scope.
+  ; items_json is a JSON array of {signal_hex? | signal_hash_hex?, timestamp,
+  ; proof | proof_json}. In historical mode, prefetches the covering
+  ; [min_ts - tolerance, max_ts + tolerance] root range in one zone_roots_range
+  ; call before validating each item. Returns {"results": [verdict_or_error...]}.
+  method validate_proofs_batch(registry_id: tstr, rln_identifier_hex: tstr, items_json: tstr, options_json: tstr) -> result
+
+  ; Pure secret recovery from two colliding RLN proofs sharing the same
+  ; (external_nullifier, nullifier) with distinct share_x. Also records the
+  ; recovered secret in the local slashed_secrets set so subsequent proofs from
+  ; that identity are rejected before Groth16. Returns {"recovered_secret": hex,
+  ; "external_nullifier": hex, "nullifier": hex}.
+  method recover_secret(proof_a_json: tstr, proof_b_json: tstr) -> result
 
   ; Spec get_epoch_quota(scope, timestamp): the epoch of the supplied
   ; timestamp, the scope's membership rate limit, and the budget still

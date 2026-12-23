@@ -10,7 +10,9 @@
   "category": "blockchain",
   "main": "rln_module_plugin",
   "dependencies": [
-    "rln_lez_module",
+    "rln_lez_module"
+  ],
+  "optional_dependencies": [
     "membership_allocation_client_module"
   ],
   "include": [],
@@ -30,14 +32,24 @@
     }
   },
   "nix": {
-    "external_libraries": [],
+    "external_libraries": [
+      {
+        "name": "libp2p",
+        "vendor_path": "lib"
+      }
+    ],
     "packages": {
       "build": [],
-      "runtime": []
+      "runtime": [
+        "nlohmann_json",
+        "tinycbor"
+      ]
     },
     "cmake": {
       "find_packages": [],
-      "extra_include_dirs": []
+      "extra_include_dirs": [
+        "lib"
+      ]
     },
     "rust": {
       "toolchain": "1.94.0",

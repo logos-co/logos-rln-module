@@ -317,7 +317,15 @@ pub(crate) struct VerdictReply {
     #[serde(skip_serializing_if = "Option::is_none")]
     external_nullifier: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    nullifier: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     recovered_secret: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    share_x: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    share_y: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    slot_key: Option<String>,
     verdict: &'static str,
 }
 
@@ -325,7 +333,11 @@ impl VerdictReply {
     pub(crate) fn verdict(verdict: &'static str) -> Self {
         VerdictReply {
             external_nullifier: None,
+            nullifier: None,
             recovered_secret: None,
+            share_x: None,
+            share_y: None,
+            slot_key: None,
             verdict,
         }
     }
@@ -333,13 +345,38 @@ impl VerdictReply {
     pub(crate) fn rate_limit_violation(recovered_secret: String) -> Self {
         VerdictReply {
             external_nullifier: None,
+            nullifier: None,
             recovered_secret: Some(recovered_secret),
+            share_x: None,
+            share_y: None,
+            slot_key: None,
             verdict: "rate_limit_violation",
         }
     }
 
     pub(crate) fn with_external_nullifier(mut self, external_nullifier: String) -> Self {
         self.external_nullifier = Some(external_nullifier);
+        self
+    }
+
+    pub(crate) fn with_slot_key(mut self, slot_key: String) -> Self {
+        self.slot_key = Some(slot_key);
+        self
+    }
+
+    pub(crate) fn with_historical_fields(
+        mut self,
+        slot_key: String,
+        external_nullifier: String,
+        nullifier: String,
+        share_x: String,
+        share_y: String,
+    ) -> Self {
+        self.slot_key = Some(slot_key);
+        self.external_nullifier = Some(external_nullifier);
+        self.nullifier = Some(nullifier);
+        self.share_x = Some(share_x);
+        self.share_y = Some(share_y);
         self
     }
 }

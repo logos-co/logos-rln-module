@@ -771,10 +771,53 @@ pub(crate) fn verify(
     }
 }
 
-pub(crate) fn recover_identity_secret_hex(
+/// Stateless Groth16 verification of a proof against its own embedded public
+/// inputs (`root`, `x`, `y`, `nullifier`, `external_nullifier`), without
+/// checking root membership against a registry window.
+pub(crate) fn verify_proof_stateless(proof: &RateLimitProof) -> Result<bool, ProofError> {
+    let rln_proof = proof.to_rln_proof()?;
+    let x = rln_proof.values.x();
+    match RLN_STATELESS.verify_with_roots(&rln_proof.proof, &rln_proof.values, &x, &[]) {
+        Ok(verdict) => Ok(verdict),
+        Err(VerifyProofError::InvalidRoot | VerifyProofError::InvalidSignal) => Ok(false),
+        Err(e) => Err(ProofError::Engine(format!("verify_stateless: {e}"))),
+    }
+}
+
+/// Verify that two colliding proofs' linear shares `(x1, y1)` and `(x2, y2)`
+/// yield a slope `a_1 = (y1 - y2) / (x1 - x2)` whose Poseidon hash equals the
+/// shared `nullifier`.
+pub(crate) fn verify_shares_match_nullifier(
+    proof_a: &RateLimitProof,
+    proof_b: &RateLimitProof,
+) -> Result<(), ProofError> {
+    let field = |bytes: &[u8; 32], label: &str| -> Result<Fr, ProofError> {
+        Fr::deserialize_compressed(&bytes[..])
+            .map_err(|e| ProofError::BadInput(format!("{label}: not a field element: {e}")))
+    };
+    let x1 = field(&proof_a.share_x, "proof_a.share_x")?;
+    let y1 = field(&proof_a.share_y, "proof_a.share_y")?;
+    let x2 = field(&proof_b.share_x, "proof_b.share_x")?;
+    let y2 = field(&proof_b.share_y, "proof_b.share_y")?;
+    let nullifier = field(&proof_a.nullifier, "nullifier")?;
+    if x1 == x2 {
+        return Err(ProofError::BadInput(
+            "proofs carry the same share_x (duplicate, not a rate-limit violation)".into(),
+        ));
+    }
+    let a1 = (y1 - y2) / (x1 - x2);
+    if Hasher::<PoseidonHash>::hash_single(a1) != nullifier {
+        return Err(ProofError::BadInput(
+            "proof shares are inconsistent with nullifier".into(),
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) fn recover_identity_secret_bytes(
     prior: ([u8; 32], [u8; 32]),
     current: ([u8; 32], [u8; 32]),
-) -> Result<String, ProofError> {
+) -> Result<[u8; 32], ProofError> {
     let field = |bytes: &[u8; 32], label: &str| -> Result<Fr, ProofError> {
         Fr::deserialize_compressed(&bytes[..])
             .map_err(|e| ProofError::BadInput(format!("{label}: not a field element: {e}")))
@@ -786,7 +829,55 @@ pub(crate) fn recover_identity_secret_hex(
     let share2 = (field(&current.0, "share_x")?, field(&current.1, "share_y")?);
     let secret = compute_id_secret(share1, share2)
         .map_err(|e| ProofError::Engine(format!("recover id secret: {e}")))?;
-    Ok(bytes_to_hex(&secret_to_bytes32(&secret)))
+    Ok(secret_to_bytes32(&secret))
+}
+
+#[cfg(test)]
+pub(crate) fn recover_identity_secret_hex(
+    prior: ([u8; 32], [u8; 32]),
+    current: ([u8; 32], [u8; 32]),
+) -> Result<String, ProofError> {
+    recover_identity_secret_bytes(prior, current).map(|b| bytes_to_hex(&b))
+}
+
+/// Pre-Groth16 `O(1)` field-arithmetic check: returns `true` if `proof` was
+/// produced by any `identity_secret` in `slashed_secrets`.
+///
+/// In RLN, `share_y = identity_secret + a_1 * share_x` and
+/// `nullifier = poseidon(a_1)`. Thus for any candidate `identity_secret`,
+/// `a_1 = (share_y - identity_secret) / share_x` and we check
+/// `poseidon(a_1) == proof.nullifier`.
+pub(crate) fn matches_slashed_secret(proof: &RateLimitProof, slashed_secrets: &[[u8; 32]]) -> bool {
+    if slashed_secrets.is_empty() {
+        return false;
+    }
+    let Ok(share_x) = Fr::deserialize_compressed(&proof.share_x[..]) else {
+        return false;
+    };
+    let Ok(share_y) = Fr::deserialize_compressed(&proof.share_y[..]) else {
+        return false;
+    };
+    let Ok(nullifier) = Fr::deserialize_compressed(&proof.nullifier[..]) else {
+        return false;
+    };
+    let zero = Fr::from(0u64);
+    if share_x == zero {
+        return slashed_secrets
+            .iter()
+            .filter_map(|b| Fr::deserialize_compressed(&b[..]).ok())
+            .any(|secret| share_y == secret);
+    }
+    let inv_x = Fr::from(1u64) / share_x;
+    for secret_bytes in slashed_secrets {
+        let Ok(secret) = Fr::deserialize_compressed(&secret_bytes[..]) else {
+            continue;
+        };
+        let a1 = (share_y - secret) * inv_x;
+        if Hasher::<PoseidonHash>::hash_single(a1) == nullifier {
+            return true;
+        }
+    }
+    false
 }
 
 #[cfg(test)]
@@ -1492,6 +1583,22 @@ mod tests {
             secret,
             "3c87aa7480ec2cad022ef39c256ddb6e4fb083c7d4a0dfdc4eee891feda7a62b"
         );
+    }
+
+    #[test]
+    fn matches_slashed_secret_detects_matching_secret_and_ignores_others() {
+        let rln_id = [9u8; 32];
+        let seed = [7u8; 32];
+        let p = generate_for_test(&seed, b"signal-slashed", 1231028105, &rln_id);
+        let (_, secret_hex) = identity_for_test(&seed);
+        let (_, other_secret_hex) = identity_for_test(&[8u8; 32]);
+        let secret = hex_to_bytes32(&secret_hex).unwrap();
+        let other = hex_to_bytes32(&other_secret_hex).unwrap();
+
+        assert!(matches_slashed_secret(&p, &[secret]));
+        assert!(matches_slashed_secret(&p, &[other, secret]));
+        assert!(!matches_slashed_secret(&p, &[other]));
+        assert!(!matches_slashed_secret(&p, &[]));
     }
 
     #[test]

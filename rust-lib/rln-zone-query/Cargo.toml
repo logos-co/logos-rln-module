@@ -1,0 +1,52 @@
+[package]
+name = "rln_zone_query"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.89"
+description = "The RLN zone query protocol /logos/rln/zone-query/1.0.0: wire codec, request handler over a ZoneSource, HTTP JSON API source (feature `http`), and libp2p zone-query client (feature `client`)"
+license = "MIT OR Apache-2.0"
+
+[workspace]
+
+[features]
+default = ["client", "http"]
+client = []
+http = ["dep:ureq"]
+
+[dependencies]
+base58 = "0.2"
+base64 = "0.22"
+hex = "0.4"
+serde_json = "1"
+sha2 = "0.10"
+ureq = { version = "2", default-features = false, features = ["tls"], optional = true }
+
+[lints.rust]
+unused_lifetimes = "warn"
+
+[lints.clippy]
+needless_pass_by_value = "warn"
+large_types_passed_by_value = "warn"
+trivially_copy_pass_by_ref = "warn"
+ref_option = "warn"
+ptr_arg = "warn"
+borrowed_box = "warn"
+implicit_clone = "warn"
+unnecessary_to_owned = "warn"
+iter_overeager_cloned = "warn"
+cloned_instead_of_copied = "warn"
+assigning_clones = "warn"
+clone_on_ref_ptr = "warn"
+rc_buffer = "warn"
+rc_mutex = "warn"
+arc_with_non_send_sync = "warn"
+mutex_atomic = "warn"
+redundant_allocation = "warn"
+box_collection = "warn"
+unnecessary_box_returns = "warn"
+large_enum_variant = "warn"
+await_holding_lock = "warn"
+needless_lifetimes = "warn"
+extra_unused_lifetimes = "warn"
+undocumented_unsafe_blocks = "warn"
+allow_attributes_without_reason = "warn"
