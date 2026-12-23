@@ -1,0 +1,32 @@
+{
+  "id_commitment": "2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e",
+  "leaf_index": 3,
+  "rate_limit": 100,
+  "rate_commitment": "9393939393939393939393939393939393939393939393939393939393939393",
+  "grace_period_start_timestamp_ms": 1800395200000,
+  "active_duration_sec": 7776000,
+  "grace_period_duration_sec": 604800,
+  "expires_at_ms": 1801000000000,
+  "status": "expired",
+  "in_tree": false,
+  "ended": null,
+  "registered": {
+    "lez_block_id": 90,
+    "lez_tx_hash": "6363636363636363636363636363636363636363636363636363636363636363"
+  },
+  "ended_at": null,
+  "newest_published": {
+    "root": "5555555555555555555555555555555555555555555555555555555555555555",
+    "to_lez_block_id": 118
+  },
+  "newest_finalized": {
+    "root": "3333333333333333333333333333333333333333333333333333333333333333",
+    "to_lez_block_id": 109
+  },
+  "proof": null,
+  "head": {
+    "lez_block_id": 120,
+    "lez_timestamp_ms": 1801000120000,
+    "root": "e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0"
+  }
+}

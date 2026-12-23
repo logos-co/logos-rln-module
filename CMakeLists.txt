@@ -10,8 +10,17 @@ endif()
 configure_file(${CMAKE_CURRENT_SOURCE_DIR}/metadata.json
                ${CMAKE_CURRENT_BINARY_DIR}/metadata.json COPYONLY)
 
+find_package(nlohmann_json REQUIRED)
+
 logos_module(
     NAME rln_module
+    SOURCES
+        src/zone_node.h
+        src/zone_node.cpp
+    EXTERNAL_LIBS
+        libp2p
+    LINK_LIBRARIES
+        tinycbor
 )
 
 find_library(LIBLOGOS_RLN_MEMBERSHIP_MODULE_RUST
@@ -35,6 +44,7 @@ message(STATUS "Found rln_module Rust static library: ${LIBLOGOS_RLN_MEMBERSHIP_
 target_link_libraries(rln_module_module_plugin PRIVATE
     ${LIBLOGOS_RLN_MEMBERSHIP_MODULE_RUST}
     logos-protocol::logos_protocol
+    nlohmann_json::nlohmann_json
 )
 
 if(APPLE)

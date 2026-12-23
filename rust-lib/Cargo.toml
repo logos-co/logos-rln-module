@@ -8,7 +8,7 @@ rust-version = "1.89"
 crate-type = ["staticlib"]
 
 [workspace]
-exclude = ["rln-signal"]
+exclude = ["rln-signal", "rln-zone-query"]
 
 [profile.release]
 panic = "abort"
@@ -29,6 +29,7 @@ hkdf = "0.12"
 rln = { version = "3.0.0", default-features = false }
 
 rln-signal = { path = "rln-signal" }
+rln_zone_query = { path = "rln-zone-query", default-features = false, features = ["client"] }
 
 rand_chacha = "0.3"
 

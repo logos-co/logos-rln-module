@@ -32,6 +32,7 @@ mod views;
 mod wallet_home;
 mod worker;
 mod zone;
+mod zone_node;
 
 mod generated {
     #![allow(warnings)]
@@ -55,7 +56,8 @@ use membership_api::{
 };
 use proof_api::{
     generate_proof_impl, generate_proof_with, get_epoch_quota_impl, get_registry_parameters_impl,
-    release_message_id_impl, validate_proof_impl, validate_proof_with, SignalArg,
+    recover_secret_impl, release_message_id_impl, validate_proof_with_options,
+    validate_proofs_batch_impl, SignalArg,
 };
 use register::{prepare_impl, register_impl};
 use scope::{backend_of, parse_registry, records_for_registry};
@@ -571,13 +573,15 @@ impl RlnModule for RlnModuleImpl {
         signal_hex: String,
         timestamp: String,
         proof_json: String,
+        options_json: String,
     ) -> Result<serde_json::Value, String> {
-        reply_result(validate_proof_impl(
+        reply_result(validate_proof_with_options(
             &registry_id,
             &rln_identifier_hex,
-            &signal_hex,
+            SignalArg::Raw(&signal_hex),
             &timestamp,
             &proof_json,
+            &options_json,
         ))
     }
 
@@ -604,14 +608,39 @@ impl RlnModule for RlnModuleImpl {
         signal_hash_hex: String,
         timestamp: String,
         proof_json: String,
+        options_json: String,
     ) -> Result<serde_json::Value, String> {
-        reply_result(validate_proof_with(
+        reply_result(validate_proof_with_options(
             &registry_id,
             &rln_identifier_hex,
             SignalArg::Prehashed(&signal_hash_hex),
             &timestamp,
             &proof_json,
+            &options_json,
         ))
+    }
+
+    fn validate_proofs_batch(
+        &self,
+        registry_id: String,
+        rln_identifier_hex: String,
+        items_json: String,
+        options_json: String,
+    ) -> Result<serde_json::Value, String> {
+        reply_result(validate_proofs_batch_impl(
+            &registry_id,
+            &rln_identifier_hex,
+            &items_json,
+            &options_json,
+        ))
+    }
+
+    fn recover_secret(
+        &self,
+        proof_a_json: String,
+        proof_b_json: String,
+    ) -> Result<serde_json::Value, String> {
+        reply_result(recover_secret_impl(&proof_a_json, &proof_b_json))
     }
 
     fn get_epoch_quota(
@@ -711,6 +740,7 @@ mod tests {
                 "00".into(),
                 "0".into(),
                 "{}".into(),
+                String::new(),
             )
             .unwrap_err();
         assert_eq!(
