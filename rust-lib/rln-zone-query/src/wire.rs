@@ -924,8 +924,8 @@ mod tests {
         }
         fn next_bytes32(seed: &mut u64) -> [u8; 32] {
             let mut out = [0u8; 32];
-            for chunk in out.chunks_exact_mut(8) {
-                chunk.copy_from_slice(&next_u64(seed).to_le_bytes());
+            for chunk in out.as_chunks_mut::<8>().0 {
+                *chunk = next_u64(seed).to_le_bytes();
             }
             out
         }

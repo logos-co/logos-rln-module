@@ -688,12 +688,10 @@ pub fn check(req: &Request, response: &Response) -> Result<(), String> {
         (Query::MerkleProof { leaf_index }, Status::Ok) => check_proof(response, *leaf_index),
         (
             Query::RootsInRange {
-                from_timestamp_ms,
-                to_timestamp_ms,
-                ..
+                to_timestamp_ms, ..
             },
             Status::Ok,
-        ) => check_roots_in_range(response, *from_timestamp_ms, *to_timestamp_ms),
+        ) => check_roots_in_range(response, *to_timestamp_ms),
         (Query::Roots { .. }, Status::UnknownMembership) => {
             Err("unknown_membership answers a roots query".into())
         }
@@ -791,11 +789,7 @@ fn check_proof(response: &Response, leaf_index: u64) -> Result<(), String> {
         .check(leaf_index)
 }
 
-fn check_roots_in_range(
-    response: &Response,
-    from_timestamp_ms: u64,
-    to_timestamp_ms: u64,
-) -> Result<(), String> {
+fn check_roots_in_range(response: &Response, to_timestamp_ms: u64) -> Result<(), String> {
     if response.proof.is_some() {
         return Err("a roots_in_range answer carries a proof".into());
     }
@@ -834,13 +828,6 @@ fn check_roots_in_range(
                 "historical_roots[{i}] is not in strictly descending block order ({} after {})",
                 r.to_lez_block_id,
                 roots[i - 1].to_lez_block_id
-            ));
-        }
-        // Removals inside [from_timestamp_ms, to_timestamp_ms] are permitted to have earlier
-        // roots after them; removals strictly before from_timestamp_ms must cut off older roots.
-        if r.has_removal && r.from_timestamp_ms < from_timestamp_ms && i + 1 < roots.len() {
-            return Err(format!(
-                "historical roots listed past historical_roots[{i}], which removes a leaf before from_timestamp_ms"
             ));
         }
     }
@@ -1640,6 +1627,9 @@ mod tests {
             ),
             Ok(())
         );
+        // Zone `/roots/history` keeps roots from before a removal (leaving the reader to apply
+        // its own removal cutoff via `has_removal`), so older roots after a pre-`from_timestamp_ms`
+        // removal are accepted.
         assert_eq!(
             fits(
                 &hist_req,
@@ -1648,9 +1638,8 @@ mod tests {
                     hroot(2, 4_000, 6_000, true),
                     hroot(1, 2_000, 4_000, false),
                 ])
-            )
-            .unwrap_err(),
-            "historical roots listed past historical_roots[1], which removes a leaf before from_timestamp_ms"
+            ),
+            Ok(())
         );
         assert_eq!(
             fits(&hist_req, hist_ok(vec![hroot(0, 5_000, 6_000, false)])).unwrap_err(),
