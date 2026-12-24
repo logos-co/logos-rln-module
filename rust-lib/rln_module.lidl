@@ -608,9 +608,11 @@ module rln_module {
   ; "registries"?:[…] (root windows are warmed immediately). A registries
   ; entry is either a "<caip10>" string or an object
   ; {"registry_id":"<caip10>","epoch_size_sec"?:N,"max_epoch_gap"?:N,
-  ; "rate_limit"?:N,"allocator"?:{…}|null,"zone"?:{…}|null} (spec: epoch size
-  ; and gap are per-registry configuration; the rate-limiting methods resolve
-  ; them per registry).
+  ; "rate_limit"?:N,"provision"?:bool,"allocator"?:{…}|null,"zone"?:{…}|null}
+  ; (spec: epoch size and gap are per-registry configuration; the
+  ; rate-limiting methods resolve them per registry; an entry's "provision"
+  ; overrides the top-level "provision" for that registry, inheriting it when
+  ; omitted).
   ; Since 0.21.0 a logos registry's roots and Merkle paths come from its RLN
   ; zone: membership_allocation_client_module's zone_roots and
   ; zone_merkle_proof, sent the registry's config account, the bootstrap peers

@@ -873,6 +873,7 @@ mod tests {
                     epoch_size_sec: 600,
                     max_epoch_gap: 1,
                     rate_limit: 100,
+                    provision: None,
                     allocator: crate::delegated::DelegatedOptions::from_allocator_block(
                         Some(&json!({ "bootstrap_peers": ["/ip4/127.0.0.1/tcp/9/p2p/Boot"] })),
                         "test",
