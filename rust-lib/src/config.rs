@@ -17,6 +17,8 @@ pub(crate) struct RegistryConfig {
     #[serde(skip)]
     pub(crate) rate_limit: u64,
     #[serde(skip)]
+    pub(crate) provision: Option<bool>,
+    #[serde(skip)]
     pub(crate) allocator: Option<DelegatedOptions>,
 }
 

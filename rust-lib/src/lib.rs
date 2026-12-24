@@ -138,6 +138,38 @@ fn parse_optional_bounded_u64(
     }
 }
 
+fn parse_optional_bool(
+    value: Option<&serde_json::Value>,
+    field: &str,
+    default: bool,
+) -> Result<bool, ApiError> {
+    match value {
+        None | Some(serde_json::Value::Null) => Ok(default),
+        Some(serde_json::Value::Bool(b)) => Ok(*b),
+        Some(other) => Err(ApiError::new(
+            ErrorKind::InvalidArgument,
+            format!("{field} must be a boolean, got {other}"),
+        )),
+    }
+}
+
+fn parse_optional_bool_override(
+    value: Option<&serde_json::Value>,
+    field: &str,
+) -> Result<Option<bool>, ApiError> {
+    match value {
+        None | Some(serde_json::Value::Null) => Ok(None),
+        Some(serde_json::Value::Bool(b)) => Ok(Some(*b)),
+        Some(other) => Err(ApiError::new(
+            ErrorKind::InvalidArgument,
+            format!("{field} must be a boolean, got {other}"),
+        )),
+    }
+}
+
+#[cfg(test)]
+static LAST_PROVISIONED: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
 static LIFECYCLE: Mutex<()> = Mutex::new(());
 
 fn start_impl(config_json: &str) -> Result<serde_json::Value, ApiError> {
@@ -187,12 +219,15 @@ fn start_impl(config_json: &str) -> Result<serde_json::Value, ApiError> {
             Some(Some(block)) => Some(block.clone().on_network(registry)),
         }
     };
+    let default_provision =
+        parse_optional_bool(cfg.get("provision"), "config_json.provision", true)?;
     let default_allocation = allocation_in(cfg.get("allocator"), "config_json.allocator")?;
 
     struct Entry {
         epoch_size_sec: u64,
         max_epoch_gap: u64,
         rate_limit: u64,
+        provision: Option<bool>,
         allocation: Option<Option<DelegatedOptions>>,
     }
 
@@ -208,6 +243,7 @@ fn start_impl(config_json: &str) -> Result<serde_json::Value, ApiError> {
                     epoch_size_sec,
                     max_epoch_gap,
                     rate_limit: default_rate,
+                    provision: None,
                     allocation: default_allocation.clone(),
                 }),
             };
@@ -219,6 +255,7 @@ fn start_impl(config_json: &str) -> Result<serde_json::Value, ApiError> {
                         epoch_size_sec: entry.epoch_size_sec,
                         max_epoch_gap: entry.max_epoch_gap,
                         rate_limit: entry.rate_limit,
+                        provision: entry.provision,
                         allocator: allocator_on(&entry.allocation, &registry),
                     },
                 );
@@ -273,6 +310,10 @@ fn start_impl(config_json: &str) -> Result<serde_json::Value, ApiError> {
                         MAX_EPOCH_GAP,
                         max_epoch_gap,
                     )?;
+                    let reg_provision = parse_optional_bool_override(
+                        o.get("provision"),
+                        &format!("registries[{raw}].provision"),
+                    )?;
                     let allocation = match o.get("allocator") {
                         None => default_allocation.clone(),
                         stated => allocation_in(stated, &format!("registries[{raw}].allocator"))?,
@@ -283,6 +324,7 @@ fn start_impl(config_json: &str) -> Result<serde_json::Value, ApiError> {
                             epoch_size_sec: reg_epoch_size,
                             max_epoch_gap: reg_max_gap,
                             rate_limit: positive("rate_limit").unwrap_or(default_rate),
+                            provision: reg_provision,
                             allocation,
                         }),
                     );
@@ -333,25 +375,30 @@ fn start_impl(config_json: &str) -> Result<serde_json::Value, ApiError> {
         roots::track(registry);
     }
     let warm_roots = !registries.is_empty();
-    let provision = cfg
-        .get("provision")
-        .and_then(serde_json::Value::as_bool)
-        .unwrap_or(true);
-    let provision_registries: Vec<ensure::Provision> = if provision {
-        registries
+    let provision_registries: Vec<ensure::Provision> = registries
+        .iter()
+        .filter(|r| {
+            per_registry
+                .get(*r)
+                .and_then(|c| c.provision)
+                .unwrap_or(default_provision)
+        })
+        .map(|r| {
+            let c = per_registry.get(r);
+            ensure::Provision {
+                registry: r.clone(),
+                rate_limit: c.map(|c| c.rate_limit).unwrap_or(default_rate),
+                allocator: c.and_then(|c| c.allocator.clone()),
+            }
+        })
+        .collect();
+    #[cfg(test)]
+    {
+        *lock(&LAST_PROVISIONED) = provision_registries
             .iter()
-            .map(|r| {
-                let c = per_registry.get(r);
-                ensure::Provision {
-                    registry: r.clone(),
-                    rate_limit: c.map(|c| c.rate_limit).unwrap_or(default_rate),
-                    allocator: c.and_then(|c| c.allocator.clone()),
-                }
-            })
-            .collect()
-    } else {
-        Vec::new()
-    };
+            .map(|p| p.registry.clone())
+            .collect();
+    }
     let selection_order = registries.clone();
     let reply = ok_json(views::StartReply::new(
         epoch_size_sec,
@@ -1288,5 +1335,202 @@ mod tests {
         reset_config_for_test();
         worker::reset_for_test();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn start_per_registry_provision_false_skips_only_that_registry() {
+        let _serial = crate::lock(&TEST_GLOBAL_LOCK);
+        reset_config_for_test();
+        worker::reset_for_test();
+        let relay = format!("logos:local:{}", "1a".repeat(32));
+        let mix = format!("logos:local:{}", "2b".repeat(32));
+
+        let out = start_impl(
+            &serde_json::json!({
+                "epoch_size_sec": 600,
+                "registries": [
+                    relay,
+                    {"registry_id": mix, "epoch_size_sec": 10, "provision": false},
+                ],
+            })
+            .to_string(),
+        )
+        .unwrap();
+        assert_eq!(out["registries"], serde_json::json!([relay, mix]));
+        assert_eq!(
+            out["overrides"].to_string(),
+            format!(
+                r#"{{"{relay}":{{"epoch_size_sec":600,"max_epoch_gap":1}},"{mix}":{{"epoch_size_sec":10,"max_epoch_gap":1}}}}"#
+            )
+        );
+        assert!(roots::tracked_contains(&relay));
+        assert!(roots::tracked_contains(&mix));
+        let (tracked, per_reg) = config::registries_snapshot();
+        assert_eq!(tracked, vec![relay.clone(), mix.clone()]);
+        assert_eq!(per_reg[&relay].provision, None);
+        assert_eq!(per_reg[&mix].provision, Some(false));
+        assert_eq!(*lock(&LAST_PROVISIONED), vec![relay.clone()]);
+
+        // A follow-up bare-string start for relay preserves mix's provision: false override.
+        start_impl(
+            &serde_json::json!({
+                "epoch_size_sec": 600,
+                "registries": [relay],
+            })
+            .to_string(),
+        )
+        .unwrap();
+        assert_eq!(*lock(&LAST_PROVISIONED), vec![relay]);
+
+        stop_impl().unwrap();
+        reset_config_for_test();
+        worker::reset_for_test();
+    }
+
+    #[test]
+    fn start_per_registry_provision_true_overrides_top_level_false() {
+        let _serial = crate::lock(&TEST_GLOBAL_LOCK);
+        reset_config_for_test();
+        worker::reset_for_test();
+        let relay = format!("logos:local:{}", "3c".repeat(32));
+        let mix = format!("logos:local:{}", "4d".repeat(32));
+
+        let out = start_impl(
+            &serde_json::json!({
+                "epoch_size_sec": 600,
+                "provision": false,
+                "registries": [
+                    {"registry_id": relay, "provision": true},
+                    mix,
+                ],
+            })
+            .to_string(),
+        )
+        .unwrap();
+        assert_eq!(out["registries"], serde_json::json!([relay, mix]));
+        assert!(roots::tracked_contains(&relay));
+        assert!(roots::tracked_contains(&mix));
+        let (_, per_reg) = config::registries_snapshot();
+        assert_eq!(per_reg[&relay].provision, Some(true));
+        assert_eq!(per_reg[&mix].provision, None);
+        assert_eq!(*lock(&LAST_PROVISIONED), vec![relay]);
+
+        stop_impl().unwrap();
+        reset_config_for_test();
+        worker::reset_for_test();
+    }
+
+    #[test]
+    fn start_omitting_per_registry_provision_inherits_top_level() {
+        let _serial = crate::lock(&TEST_GLOBAL_LOCK);
+        reset_config_for_test();
+        worker::reset_for_test();
+        let relay = format!("logos:local:{}", "5e".repeat(32));
+        let mix = format!("logos:local:{}", "6f".repeat(32));
+
+        start_impl(
+            &serde_json::json!({
+                "epoch_size_sec": 600,
+                "registries": [
+                    relay,
+                    {"registry_id": mix, "epoch_size_sec": 10},
+                ],
+            })
+            .to_string(),
+        )
+        .unwrap();
+        assert_eq!(*lock(&LAST_PROVISIONED), vec![relay.clone(), mix.clone()]);
+
+        start_impl(
+            &serde_json::json!({
+                "epoch_size_sec": 600,
+                "provision": false,
+                "registries": [
+                    relay,
+                    {"registry_id": mix, "epoch_size_sec": 10},
+                ],
+            })
+            .to_string(),
+        )
+        .unwrap();
+        assert!(lock(&LAST_PROVISIONED).is_empty());
+
+        stop_impl().unwrap();
+        reset_config_for_test();
+        worker::reset_for_test();
+    }
+
+    #[test]
+    fn start_rejects_non_boolean_provision() {
+        let _serial = crate::lock(&TEST_GLOBAL_LOCK);
+        reset_config_for_test();
+        worker::reset_for_test();
+        let reg = format!("logos:local:{}", "7a".repeat(32));
+
+        for (bad, prefix) in [
+            (
+                serde_json::json!({"epoch_size_sec": 600, "provision": "true"}),
+                "config_json.provision",
+            ),
+            (
+                serde_json::json!({"epoch_size_sec": 600, "provision": 1}),
+                "config_json.provision",
+            ),
+            (
+                serde_json::json!({"epoch_size_sec": 600, "provision": {}}),
+                "config_json.provision",
+            ),
+            (
+                serde_json::json!({
+                    "epoch_size_sec": 600,
+                    "registries": [{"registry_id": reg, "provision": "false"}],
+                }),
+                "registries[",
+            ),
+            (
+                serde_json::json!({
+                    "epoch_size_sec": 600,
+                    "registries": [{"registry_id": reg, "provision": 0}],
+                }),
+                "registries[",
+            ),
+            (
+                serde_json::json!({
+                    "epoch_size_sec": 600,
+                    "registries": [{"registry_id": reg, "provision": []}],
+                }),
+                "registries[",
+            ),
+        ] {
+            let err = start_impl(&bad.to_string()).unwrap_err();
+            assert_eq!(
+                err.kind,
+                ErrorKind::InvalidArgument,
+                "{bad}: {}",
+                err.message
+            );
+            assert!(
+                err.message.starts_with(prefix) && err.message.contains("must be a boolean"),
+                "{bad}: {}",
+                err.message
+            );
+        }
+
+        // null is treated as omitted (inherits default).
+        let ok = start_impl(
+            &serde_json::json!({
+                "epoch_size_sec": 600,
+                "provision": null,
+                "registries": [{"registry_id": reg, "provision": null}],
+            })
+            .to_string(),
+        )
+        .unwrap();
+        assert_eq!(ok["started"], serde_json::json!(true));
+        assert_eq!(*lock(&LAST_PROVISIONED), vec![reg]);
+
+        stop_impl().unwrap();
+        reset_config_for_test();
+        worker::reset_for_test();
     }
 }

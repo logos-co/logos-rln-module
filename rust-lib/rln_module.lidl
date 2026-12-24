@@ -518,9 +518,10 @@ module rln_module {
   ; "registries"?:[…] (root windows are warmed immediately). A registries
   ; entry is either a "<caip10>" string or an object
   ; {"registry_id":"<caip10>","epoch_size_sec"?:N,"max_epoch_gap"?:N,
-  ; "rate_limit"?:N,"allocator"?:{…}|null} (spec: epoch size and gap are
-  ; per-registry configuration; the rate-limiting methods resolve them per
-  ; registry).
+  ; "rate_limit"?:N,"provision"?:bool,"allocator"?:{…}|null} (spec: epoch
+  ; size and gap are per-registry configuration; the rate-limiting methods
+  ; resolve them per registry; an entry's "provision" overrides the top-level
+  ; "provision" for that registry, inheriting it when omitted).
   ; Since 0.14.4 "allocator" names the membership allocator (RLN Membership
   ; Allocation Protocol, membership_allocation_client_module on this node)
   ; provisioning asks FIRST: {"discover"?:bool (default true),
