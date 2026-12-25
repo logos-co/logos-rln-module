@@ -110,10 +110,15 @@ module rln_module {
   ; tx_result/rate_limit_mismatch are present only when the method comments
   ; above describe them as such; retryable never appears without failed_reason.
   type Membership {
+    ? allocator_reason: tstr
+    ? certainty: tstr
     credential: Credential
+    ? error_code: tstr
+    ? error_origin: tstr
     ? failed_reason: tstr
     leaf_index: int
     membership_hash: tstr
+    ? pending_stage: tstr
     rate_limit: int
     ? rate_limit_mismatch: bool
     registry_id: tstr
@@ -122,17 +127,26 @@ module rln_module {
     state: tstr
     submitted_at: int
     ? tx_result: tstr
+    ? zone_detail: tstr
   }
   ; get_membership_state's reply. registry_id/state are always present;
   ; membership_hash/leaf_index/rate_limit are present only once a single
   ; membership resolves for the scope (state:"unknown" -> none of the three;
   ; more than one candidate is an ambiguous_selection ERROR, not this shape).
   type MembershipState {
+    ? allocator_reason: tstr
+    ? certainty: tstr
+    ? error_code: tstr
+    ? error_origin: tstr
+    ? failed_reason: tstr
     ? leaf_index: int
     ? membership_hash: tstr
+    ? pending_stage: tstr
     ? rate_limit: int
     registry_id: tstr
+    ? retryable: bool
     state: tstr
+    ? zone_detail: tstr
   }
   type EpochQuota {
     epoch_index: int
@@ -356,6 +370,15 @@ module rln_module {
   ; — wrapped in an object so the same shape can become the pass-2
   ; subscription event payload (which must carry registry_id).
   method get_valid_roots(registry_id: tstr) -> tstr
+
+  ; Lightweight RLN zone readiness probe for one CAIP-10 registry_id. Queries
+  ; the registry's RLN zone for valid roots without mutating local state.
+  ; On a ready zone with at least one valid root:
+  ;   {"latest_root":"<hex64>","ready":true,"registry_id":"<caip10>","root_count":N}
+  ; On an empty, not-ready, or unreachable zone (never fails the IPC call):
+  ;   {"detail":"<message>","error_kind":"<kind>","ready":false,"registry_id":"<caip10>"}
+  ; Malformed CAIP-10 or unknown namespace returns the standard error envelope.
+  method check_zone_ready(registry_id: tstr) -> tstr
 
   ; Spec generate_proof(scope, signal, timestamp). Scope = (registry_id,
   ; rln_identifier_hex — the application's 32-byte scope key). signal_hex: the

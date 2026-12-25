@@ -1,6 +1,9 @@
 use std::time::Duration;
 
-use crate::lifecycle::{self, confirmation_deadline, MembershipRecord, MembershipState};
+use crate::lifecycle::{
+    self, confirmation_deadline, ErrorCertainty, ErrorOrigin, FailureDetails, MembershipRecord,
+    MembershipState, PendingStage,
+};
 use crate::path_cache;
 use crate::provider::{backend_for, ProviderMembership, Registry};
 use crate::registry_id;
@@ -93,8 +96,8 @@ fn apply_observed(
             m.leaf_index = Some(l);
         }
         m.rate_limit = Some(pm.rate_limit);
-        m.failed_reason = None;
-        m.retryable = None;
+        m.clear_failure();
+        m.clear_pending_stage();
     })
 }
 
@@ -120,12 +123,23 @@ fn confirm_on_zone(record: &MembershipRecord, pm: &ProviderMembership) {
     let prepared = match fetched {
         Ok(prepared) => prepared,
         Err(e) => {
-            let recorded = (record.cache.leaf_index, record.cache.rate_limit)
-                == (Some(leaf_index), Some(pm.rate_limit));
+            let recorded = (
+                record.cache.leaf_index,
+                record.cache.rate_limit,
+                record.cache.pending_stage,
+                record.cache.zone_detail.as_deref(),
+            ) == (
+                Some(leaf_index),
+                Some(pm.rate_limit),
+                Some(PendingStage::AwaitingZone),
+                Some(e.message.as_str()),
+            );
             if !recorded {
                 if let Err(w) = write_if_still(hash, expected, |m| {
                     m.leaf_index = Some(leaf_index);
                     m.rate_limit = Some(pm.rate_limit);
+                    m.pending_stage = Some(PendingStage::AwaitingZone);
+                    m.zone_detail = Some(e.message.clone());
                 }) {
                     eprintln!("membership poller: leaf update failed: {}", w.message);
                 }
@@ -189,9 +203,19 @@ fn tick(refresh_states: bool) {
             },
             Some(None) if now > confirmation_deadline(&record) => {
                 let result = write_if_still(hash, expected, |m| {
-                    m.state = MembershipState::Failed;
-                    m.failed_reason = Some("confirmation_window_elapsed".to_string());
-                    m.retryable = Some(true);
+                    let origin = if m.pending_stage == Some(PendingStage::AwaitingZone) {
+                        ErrorOrigin::Zone
+                    } else {
+                        ErrorOrigin::Chain
+                    };
+                    m.set_failure(FailureDetails {
+                        failed_reason: "confirmation_window_elapsed".to_string(),
+                        retryable: Some(true),
+                        error_code: Some("confirmation_window_elapsed".to_string()),
+                        error_origin: Some(origin),
+                        certainty: Some(ErrorCertainty::OutcomeUnknown),
+                        allocator_reason: None,
+                    });
                 });
                 match result {
                     Err(e) => eprintln!("membership poller: fail update failed: {}", e.message),
@@ -251,10 +275,24 @@ fn tick(refresh_states: bool) {
             Some(None) => {
                 let (state, reason) = absent_verdict(&record);
                 let updated = write_if_still(hash, expected, |m| {
-                    m.state = state;
-                    m.failed_reason = Some(reason.to_string());
                     if state == MembershipState::Failed {
-                        m.retryable = Some(true);
+                        let origin = if m.pending_stage == Some(PendingStage::AwaitingZone) {
+                            ErrorOrigin::Zone
+                        } else {
+                            ErrorOrigin::Chain
+                        };
+                        m.set_failure(FailureDetails {
+                            failed_reason: reason.to_string(),
+                            retryable: Some(true),
+                            error_code: Some(reason.to_string()),
+                            error_origin: Some(origin),
+                            certainty: Some(ErrorCertainty::OutcomeUnknown),
+                            allocator_reason: None,
+                        });
+                    } else {
+                        m.state = state;
+                        m.failed_reason = Some(reason.to_string());
+                        m.clear_pending_stage();
                     }
                 });
                 if let Ok(Some(prior)) = updated {
@@ -886,6 +924,126 @@ mod tests {
         assert!(rec.cache.first_active_at.is_some());
         assert!(store.prepared_records().is_empty());
 
+        crate::sealed_store::store::publish(None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn confirm_on_zone_tracks_awaiting_zone_stage_clears_on_active_and_attributes_zone_timeout() {
+        use crate::lifecycle::{ErrorCertainty, ErrorOrigin, PendingStage};
+        let _serial = crate::lock(&TEST_GLOBAL_LOCK);
+        crate::worker::reset_for_test();
+        let dir =
+            std::env::temp_dir().join(format!("rln-poller-zone-stage-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (imp, store) = imp_with_store(dir.clone());
+        store.unlock("pw").unwrap();
+        crate::start_impl(r#"{"epoch_size_sec": 600, "provision": false}"#).unwrap();
+
+        let registry = "fakens:local:zonestage";
+        let rln_id = "cd".repeat(32);
+        let (commitment, secret, leaf) = member(76);
+        seed_membership(
+            &store,
+            "zs",
+            registry,
+            &commitment,
+            &rln_id,
+            &secret,
+            MembershipState::Pending,
+            0,
+            100,
+        );
+        store
+            .update_cache("zs", |m| {
+                m.leaf_index = None;
+                m.pending_stage = Some(PendingStage::ConfirmingChain);
+            })
+            .unwrap();
+        let tree = TestTree::new(&[(6, leaf)]);
+
+        // Zone not ready yet: pending_stage transitions to awaiting_zone + zone_detail populated.
+        serve(
+            &tree,
+            serde_json::json!({ "kind": "not_ready", "error": "zone still catching up" }),
+            MembershipState::Active,
+            Some(6),
+        );
+        poller::tick(false);
+        let rec = store.membership("zs").unwrap();
+        assert_eq!(rec.cache.state, MembershipState::Pending);
+        assert_eq!(rec.cache.pending_stage, Some(PendingStage::AwaitingZone));
+        assert!(
+            rec.cache
+                .zone_detail
+                .as_deref()
+                .is_some_and(|d| d.contains("zone still catching up")),
+            "got: {:?}",
+            rec.cache.zone_detail
+        );
+        let view = crate::membership_api::get_membership_state_impl(imp.store(), registry, &rln_id)
+            .unwrap();
+        assert_eq!(view["pending_stage"], "awaiting_zone");
+        assert!(view["zone_detail"]
+            .as_str()
+            .is_some_and(|d| d.contains("zone still catching up")));
+
+        // Once zone serves the path, Active clears pending_stage and zone_detail.
+        serve(&tree, tree.proof_reply(6), MembershipState::Active, Some(6));
+        poller::tick(false);
+        let rec = store.membership("zs").unwrap();
+        assert_eq!(rec.cache.state, MembershipState::Active);
+        assert_eq!(rec.cache.pending_stage, None);
+        assert_eq!(rec.cache.zone_detail, None);
+        assert_eq!(rec.cache.error_code, None);
+        assert_eq!(rec.cache.error_origin, None);
+
+        // If confirmation window elapses while awaiting_zone, error_origin is Zone and pending_stage is cleared.
+        let (c2, s2, _) = member(77);
+        seed_membership(
+            &store,
+            "zs-timeout",
+            registry,
+            &c2,
+            &"ce".repeat(32),
+            &s2,
+            MembershipState::Pending,
+            8,
+            100,
+        );
+        store
+            .update_cache("zs-timeout", |m| {
+                m.pending_stage = Some(PendingStage::AwaitingZone);
+                m.zone_detail = Some("zone unreachable".to_string());
+                m.confirm_deadline = Some(1);
+            })
+            .unwrap();
+        crate::test_support::install_backend(fake::backend(
+            FakeTree::default(),
+            FakeRegistry {
+                membership: Some(None),
+                bounds: None,
+            },
+            FakePayer::default(),
+        ));
+        poller::tick(false);
+        let rec = store.membership("zs-timeout").unwrap();
+        assert_eq!(rec.cache.state, MembershipState::Failed);
+        assert_eq!(
+            rec.cache.failed_reason.as_deref(),
+            Some("confirmation_window_elapsed")
+        );
+        assert_eq!(
+            rec.cache.error_code.as_deref(),
+            Some("confirmation_window_elapsed")
+        );
+        assert_eq!(rec.cache.error_origin, Some(ErrorOrigin::Zone));
+        assert_eq!(rec.cache.certainty, Some(ErrorCertainty::OutcomeUnknown));
+        assert_eq!(rec.cache.pending_stage, None);
+        assert_eq!(rec.cache.zone_detail, None);
+
+        crate::stop_impl().unwrap();
+        crate::worker::reset_for_test();
         crate::sealed_store::store::publish(None);
         let _ = std::fs::remove_dir_all(&dir);
     }

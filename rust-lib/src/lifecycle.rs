@@ -50,6 +50,43 @@ pub(crate) struct StoredCredential {
 
 pub const CONFIRMATION_WINDOW_SECS: u64 = 300;
 
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug)]
+#[serde(rename_all = "snake_case")]
+pub enum PendingStage {
+    Submitting,
+    ConfirmingChain,
+    AwaitingZone,
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug)]
+#[serde(rename_all = "snake_case")]
+pub enum ErrorOrigin {
+    AllocatorRefused,
+    Discovery,
+    Transport,
+    Chain,
+    Zone,
+    Local,
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug)]
+#[serde(rename_all = "snake_case")]
+pub enum ErrorCertainty {
+    DefinitelyNotSubmitted,
+    OutcomeUnknown,
+    Submitted,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct FailureDetails {
+    pub(crate) failed_reason: String,
+    pub(crate) retryable: Option<bool>,
+    pub(crate) error_code: Option<String>,
+    pub(crate) error_origin: Option<ErrorOrigin>,
+    pub(crate) certainty: Option<ErrorCertainty>,
+    pub(crate) allocator_reason: Option<String>,
+}
+
 #[derive(Serialize, Deserialize, Clone, PartialEq)]
 pub struct CacheState {
     pub state: MembershipState,
@@ -61,6 +98,18 @@ pub struct CacheState {
     pub failed_reason: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub retryable: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_code: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_origin: Option<ErrorOrigin>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub certainty: Option<ErrorCertainty>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allocator_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_stage: Option<PendingStage>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub zone_detail: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tx_result: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -77,6 +126,12 @@ impl Default for CacheState {
             rate_limit: None,
             failed_reason: None,
             retryable: None,
+            error_code: None,
+            error_origin: None,
+            certainty: None,
+            allocator_reason: None,
+            pending_stage: None,
+            zone_detail: None,
             tx_result: None,
             first_active_at: None,
             confirm_deadline: None,
@@ -85,10 +140,40 @@ impl Default for CacheState {
 }
 
 impl CacheState {
-    pub(crate) fn mark_submit_failed(&mut self, message: &str, retryable: bool) {
+    pub(crate) fn clear_failure(&mut self) {
+        self.failed_reason = None;
+        self.retryable = None;
+        self.error_code = None;
+        self.error_origin = None;
+        self.certainty = None;
+        self.allocator_reason = None;
+    }
+
+    pub(crate) fn clear_pending_stage(&mut self) {
+        self.pending_stage = None;
+        self.zone_detail = None;
+    }
+
+    pub(crate) fn set_failure(&mut self, details: FailureDetails) {
         self.state = MembershipState::Failed;
-        self.failed_reason = Some(format!("submit_failed: {message}"));
-        self.retryable = Some(retryable);
+        self.failed_reason = Some(details.failed_reason);
+        self.retryable = details.retryable;
+        self.error_code = details.error_code;
+        self.error_origin = details.error_origin;
+        self.certainty = details.certainty;
+        self.allocator_reason = details.allocator_reason;
+        self.clear_pending_stage();
+    }
+
+    pub(crate) fn mark_submit_failed(&mut self, message: &str, retryable: bool) {
+        self.set_failure(FailureDetails {
+            failed_reason: format!("submit_failed: {message}"),
+            retryable: Some(retryable),
+            error_code: Some("submit_failed".to_string()),
+            error_origin: Some(ErrorOrigin::Chain),
+            certainty: Some(ErrorCertainty::DefinitelyNotSubmitted),
+            allocator_reason: None,
+        });
     }
 
     pub(crate) fn record_async_submit_error(&mut self, message: &str, retryable: bool) {
@@ -467,6 +552,88 @@ mod tests {
         assert_eq!(
             serde_json::to_value(MembershipState::Slashed).unwrap(),
             serde_json::json!("slashed")
+        );
+    }
+
+    #[test]
+    fn cache_state_serde_is_backwards_compatible_with_legacy_json() {
+        let legacy = serde_json::json!({
+            "state": "failed",
+            "leaf_index": 3,
+            "rate_limit": 100,
+            "failed_reason": "submit_failed: boom",
+            "retryable": false
+        });
+        let parsed: CacheState = serde_json::from_value(legacy).unwrap();
+        assert_eq!(parsed.state, MembershipState::Failed);
+        assert_eq!(parsed.leaf_index, Some(3));
+        assert_eq!(parsed.rate_limit, Some(100));
+        assert_eq!(parsed.failed_reason.as_deref(), Some("submit_failed: boom"));
+        assert_eq!(parsed.retryable, Some(false));
+        assert_eq!(parsed.error_code, None);
+        assert_eq!(parsed.error_origin, None);
+        assert_eq!(parsed.certainty, None);
+        assert_eq!(parsed.allocator_reason, None);
+        assert_eq!(parsed.pending_stage, None);
+        assert_eq!(parsed.zone_detail, None);
+
+        // None fields are omitted on serialize.
+        let encoded = serde_json::to_value(&parsed).unwrap();
+        assert!(encoded.get("error_code").is_none());
+        assert!(encoded.get("error_origin").is_none());
+        assert!(encoded.get("certainty").is_none());
+        assert!(encoded.get("allocator_reason").is_none());
+        assert!(encoded.get("pending_stage").is_none());
+        assert!(encoded.get("zone_detail").is_none());
+
+        // Wire strings for the structured enums.
+        assert_eq!(
+            serde_json::to_value(PendingStage::Submitting).unwrap(),
+            serde_json::json!("submitting")
+        );
+        assert_eq!(
+            serde_json::to_value(PendingStage::ConfirmingChain).unwrap(),
+            serde_json::json!("confirming_chain")
+        );
+        assert_eq!(
+            serde_json::to_value(PendingStage::AwaitingZone).unwrap(),
+            serde_json::json!("awaiting_zone")
+        );
+        assert_eq!(
+            serde_json::to_value(ErrorOrigin::AllocatorRefused).unwrap(),
+            serde_json::json!("allocator_refused")
+        );
+        assert_eq!(
+            serde_json::to_value(ErrorOrigin::Discovery).unwrap(),
+            serde_json::json!("discovery")
+        );
+        assert_eq!(
+            serde_json::to_value(ErrorOrigin::Transport).unwrap(),
+            serde_json::json!("transport")
+        );
+        assert_eq!(
+            serde_json::to_value(ErrorOrigin::Chain).unwrap(),
+            serde_json::json!("chain")
+        );
+        assert_eq!(
+            serde_json::to_value(ErrorOrigin::Zone).unwrap(),
+            serde_json::json!("zone")
+        );
+        assert_eq!(
+            serde_json::to_value(ErrorOrigin::Local).unwrap(),
+            serde_json::json!("local")
+        );
+        assert_eq!(
+            serde_json::to_value(ErrorCertainty::DefinitelyNotSubmitted).unwrap(),
+            serde_json::json!("definitely_not_submitted")
+        );
+        assert_eq!(
+            serde_json::to_value(ErrorCertainty::OutcomeUnknown).unwrap(),
+            serde_json::json!("outcome_unknown")
+        );
+        assert_eq!(
+            serde_json::to_value(ErrorCertainty::Submitted).unwrap(),
+            serde_json::json!("submitted")
         );
     }
 }

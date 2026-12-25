@@ -4,8 +4,8 @@ use crate::config::{epoch_params_for, DEFAULT_RATE_LIMIT};
 use crate::delegated::{delegated_request_args, DelegatedOptions};
 use crate::error::{ApiError, ErrorKind};
 use crate::lifecycle::{
-    self, note_granted_by, AllocationNote, CacheState, FallbackCode, MembershipRecord,
-    MembershipState, StoredCredential,
+    self, note_granted_by, AllocationNote, CacheState, ErrorCertainty, ErrorOrigin, FailureDetails,
+    FallbackCode, MembershipRecord, MembershipState, PendingStage, StoredCredential,
 };
 use crate::poller;
 use crate::proof;
@@ -97,11 +97,68 @@ pub(crate) const ALLOCATION_FAILED: &str = "allocation_failed";
 
 #[derive(Debug, PartialEq, Eq)]
 enum AllocationFailure {
-    Unconfirmed { error: String, timeout: bool },
-    DiscoveryMiss(String),
-    Unavailable { error: String, retryable: bool },
-    CredentialUsed(String),
-    Failed(String),
+    Unconfirmed {
+        error: String,
+        timeout: bool,
+    },
+    DiscoveryMiss {
+        error: String,
+        error_code: String,
+        retryable: bool,
+    },
+    Unavailable {
+        error: String,
+        error_code: String,
+        error_origin: ErrorOrigin,
+        retryable: bool,
+    },
+    CredentialUsed {
+        error: String,
+        allocator_reason: String,
+    },
+    Refused {
+        error: String,
+        error_code: String,
+        allocator_reason: String,
+        retryable: bool,
+    },
+    Failed {
+        error: String,
+        error_code: String,
+        error_origin: ErrorOrigin,
+        certainty: ErrorCertainty,
+        retryable: bool,
+        allocator_reason: Option<String>,
+    },
+}
+
+fn clean_allocator_reason(error: &str, peer_id: Option<&str>) -> String {
+    let head = error
+        .split_once("; before that:")
+        .map_or(error, |(before, _)| before)
+        .trim();
+    let unprefixed = match peer_id {
+        Some(peer) if !peer.is_empty() => head
+            .strip_prefix(peer)
+            .and_then(|rest| rest.strip_prefix(": "))
+            .map(str::trim)
+            .unwrap_or(head),
+        _ => head,
+    };
+    if unprefixed.is_empty() {
+        head.to_owned()
+    } else {
+        unprefixed.to_owned()
+    }
+}
+
+fn parse_certainty(raw: Option<&str>) -> Option<ErrorCertainty> {
+    match raw? {
+        "definitely_not_submitted" => Some(ErrorCertainty::DefinitelyNotSubmitted),
+        "outcome_unknown" => Some(ErrorCertainty::OutcomeUnknown),
+        "submitted" => Some(ErrorCertainty::Submitted),
+        _ => None,
+    }
 }
 
 fn is_transient_not_submitted(error: &str) -> bool {
@@ -132,6 +189,13 @@ impl AllocationFailure {
         };
         let discovery = reply.get("discovery").and_then(serde_json::Value::as_str);
         let reason = reply.get("reason").and_then(serde_json::Value::as_str);
+        let code = reply.get("code").and_then(serde_json::Value::as_str);
+        let reply_retryable = reply.get("retryable").and_then(serde_json::Value::as_bool);
+        let reply_certainty =
+            parse_certainty(reply.get("certainty").and_then(serde_json::Value::as_str));
+        let peer_id = reply
+            .get("allocatorPeerId")
+            .and_then(serde_json::Value::as_str);
         let lower = error.to_lowercase();
         let is_timeout =
             reason == Some("timeout") || lower.contains("timeout") || lower.contains("timed out");
@@ -140,35 +204,72 @@ impl AllocationFailure {
                 error,
                 timeout: is_timeout,
             },
-            ("no_provider", Some("not_joined" | "none_advertising"), _) => {
-                Self::DiscoveryMiss(error)
+            ("no_provider", Some(disc @ ("not_joined" | "none_advertising")), _) => {
+                Self::DiscoveryMiss {
+                    error,
+                    error_code: code.unwrap_or(disc).to_owned(),
+                    retryable: reply_retryable.unwrap_or(true),
+                }
             }
             ("no_provider", Some("unavailable"), _) => Self::Unavailable {
                 error,
-                retryable: false,
+                error_code: code.unwrap_or("no_provider").to_owned(),
+                error_origin: ErrorOrigin::Discovery,
+                retryable: reply_retryable.unwrap_or(false),
             },
             ("no_provider", None, _) => Self::Unavailable {
                 error,
-                retryable: true,
+                error_code: code.unwrap_or("no_provider").to_owned(),
+                error_origin: ErrorOrigin::Transport,
+                retryable: reply_retryable.unwrap_or(true),
             },
             ("not_submitted", _, _) if is_transient_not_submitted(&error) => Self::Unavailable {
                 error,
-                retryable: true,
+                error_code: code.or(reason).unwrap_or("not_submitted").to_owned(),
+                error_origin: ErrorOrigin::Transport,
+                retryable: reply_retryable.unwrap_or(true),
             },
-            ("refused", _, Some("credential_used")) => Self::CredentialUsed(error),
+            ("refused", _, Some("credential_used")) => Self::CredentialUsed {
+                allocator_reason: clean_allocator_reason(&error, peer_id),
+                error,
+            },
+            ("refused", _, reason) => Self::Refused {
+                error_code: reason.or(code).unwrap_or("refused").to_owned(),
+                allocator_reason: clean_allocator_reason(&error, peer_id),
+                retryable: reply_retryable.unwrap_or(false),
+                error,
+            },
             ("failed", _, _) if is_timeout => Self::Unconfirmed {
                 error,
                 timeout: true,
             },
-            _ => Self::Failed(error),
+            _ => {
+                let error_code = reason
+                    .or(code)
+                    .or_else(|| (!kind.is_empty()).then_some(kind))
+                    .unwrap_or(ALLOCATION_FAILED)
+                    .to_owned();
+                let error_origin = if kind == "not_submitted" {
+                    ErrorOrigin::Transport
+                } else {
+                    ErrorOrigin::AllocatorRefused
+                };
+                Self::Failed {
+                    error,
+                    error_code,
+                    error_origin,
+                    certainty: reply_certainty.unwrap_or(ErrorCertainty::DefinitelyNotSubmitted),
+                    retryable: reply_retryable.unwrap_or(false),
+                    allocator_reason: None,
+                }
+            }
         })
     }
 }
 
-fn fail_pending(m: &mut CacheState, error: &str) {
+fn fail_pending(m: &mut CacheState, details: FailureDetails) {
     if m.state == MembershipState::Pending {
-        m.state = MembershipState::Failed;
-        m.failed_reason = Some(format!("{ALLOCATION_FAILED}: {error}"));
+        m.set_failure(details);
     }
 }
 
@@ -212,6 +313,7 @@ pub(crate) fn funded_submit_callback(
                                 m.leaf_index = Some(leaf);
                             }
                         }
+                        m.pending_stage = Some(PendingStage::ConfirmingChain);
                         m.tx_result = Some(reply);
                     }
                 },
@@ -256,10 +358,13 @@ pub(crate) fn delegated_submit_callback(
                         v.get("config_account")
                             .and_then(|x| x.as_str())
                             .filter(|got| !got.eq_ignore_ascii_case(&registry_account))
-                            .map(|got| {
-                                AllocationFailure::Failed(format!(
-                                    "registered on {got}, not {registry_account}"
-                                ))
+                            .map(|got| AllocationFailure::Failed {
+                                error: format!("registered on {got}, not {registry_account}"),
+                                error_code: "config_account_mismatch".to_owned(),
+                                error_origin: ErrorOrigin::Local,
+                                certainty: ErrorCertainty::DefinitelyNotSubmitted,
+                                retryable: false,
+                                allocator_reason: None,
                             })
                     });
                     match failure {
@@ -288,21 +393,40 @@ pub(crate) fn delegated_submit_callback(
                             );
                             return;
                         }
-                        Some(AllocationFailure::DiscoveryMiss(msg)) => {
+                        Some(AllocationFailure::DiscoveryMiss {
+                            error,
+                            error_code,
+                            retryable,
+                        }) => {
                             if m.state == MembershipState::Pending {
                                 lifecycle::note_allocation_outcome(
                                     &hash,
                                     AllocationNote {
                                         code: FallbackCode::NotFound,
-                                        retryable: true,
+                                        retryable,
                                         detail: None,
                                     },
                                 );
                             }
-                            fail_pending(m, &msg);
+                            fail_pending(
+                                m,
+                                FailureDetails {
+                                    failed_reason: format!("{ALLOCATION_FAILED}: {error}"),
+                                    retryable: Some(retryable),
+                                    error_code: Some(error_code),
+                                    error_origin: Some(ErrorOrigin::Discovery),
+                                    certainty: Some(ErrorCertainty::DefinitelyNotSubmitted),
+                                    allocator_reason: None,
+                                },
+                            );
                             return;
                         }
-                        Some(AllocationFailure::Unavailable { error, retryable }) => {
+                        Some(AllocationFailure::Unavailable {
+                            error,
+                            error_code,
+                            error_origin,
+                            retryable,
+                        }) => {
                             if m.state == MembershipState::Pending {
                                 lifecycle::note_allocation_outcome(
                                     &hash,
@@ -313,10 +437,23 @@ pub(crate) fn delegated_submit_callback(
                                     },
                                 );
                             }
-                            fail_pending(m, &error);
+                            fail_pending(
+                                m,
+                                FailureDetails {
+                                    failed_reason: format!("{ALLOCATION_FAILED}: {error}"),
+                                    retryable: Some(retryable),
+                                    error_code: Some(error_code),
+                                    error_origin: Some(error_origin),
+                                    certainty: Some(ErrorCertainty::DefinitelyNotSubmitted),
+                                    allocator_reason: None,
+                                },
+                            );
                             return;
                         }
-                        Some(AllocationFailure::CredentialUsed(msg)) => {
+                        Some(AllocationFailure::CredentialUsed {
+                            error,
+                            allocator_reason,
+                        }) => {
                             if m.state == MembershipState::Pending {
                                 lifecycle::note_allocation_outcome(
                                     &hash,
@@ -327,21 +464,77 @@ pub(crate) fn delegated_submit_callback(
                                     },
                                 );
                             }
-                            fail_pending(m, &msg);
+                            fail_pending(
+                                m,
+                                FailureDetails {
+                                    failed_reason: format!("{ALLOCATION_FAILED}: {error}"),
+                                    retryable: Some(false),
+                                    error_code: Some("credential_used".to_owned()),
+                                    error_origin: Some(ErrorOrigin::AllocatorRefused),
+                                    certainty: Some(ErrorCertainty::DefinitelyNotSubmitted),
+                                    allocator_reason: Some(allocator_reason),
+                                },
+                            );
                             return;
                         }
-                        Some(AllocationFailure::Failed(msg)) => {
+                        Some(AllocationFailure::Refused {
+                            error,
+                            error_code,
+                            allocator_reason,
+                            retryable,
+                        }) => {
                             if m.state == MembershipState::Pending {
                                 lifecycle::note_allocation_outcome(
                                     &hash,
                                     AllocationNote {
                                         code: FallbackCode::Refused,
-                                        retryable: false,
+                                        retryable,
                                         detail: None,
                                     },
                                 );
                             }
-                            fail_pending(m, &msg);
+                            fail_pending(
+                                m,
+                                FailureDetails {
+                                    failed_reason: format!("{ALLOCATION_FAILED}: {error}"),
+                                    retryable: Some(retryable),
+                                    error_code: Some(error_code),
+                                    error_origin: Some(ErrorOrigin::AllocatorRefused),
+                                    certainty: Some(ErrorCertainty::DefinitelyNotSubmitted),
+                                    allocator_reason: Some(allocator_reason),
+                                },
+                            );
+                            return;
+                        }
+                        Some(AllocationFailure::Failed {
+                            error,
+                            error_code,
+                            error_origin,
+                            certainty,
+                            retryable,
+                            allocator_reason,
+                        }) => {
+                            if m.state == MembershipState::Pending {
+                                lifecycle::note_allocation_outcome(
+                                    &hash,
+                                    AllocationNote {
+                                        code: FallbackCode::Refused,
+                                        retryable,
+                                        detail: None,
+                                    },
+                                );
+                            }
+                            fail_pending(
+                                m,
+                                FailureDetails {
+                                    failed_reason: format!("{ALLOCATION_FAILED}: {error}"),
+                                    retryable: Some(retryable),
+                                    error_code: Some(error_code),
+                                    error_origin: Some(error_origin),
+                                    certainty: Some(certainty),
+                                    allocator_reason,
+                                },
+                            );
                             return;
                         }
                         None => {}
@@ -353,8 +546,7 @@ pub(crate) fn delegated_submit_callback(
                             if m.failed_reason.as_deref() == Some(WINDOW_ELAPSED) =>
                         {
                             m.state = MembershipState::Pending;
-                            m.failed_reason = None;
-                            m.retryable = None;
+                            m.clear_failure();
                             reopened = true;
                         }
                         _ => return,
@@ -362,6 +554,8 @@ pub(crate) fn delegated_submit_callback(
                     if let Some(leaf) = v.get("leaf_index").and_then(|x| x.as_u64()) {
                         m.leaf_index = Some(leaf);
                     }
+                    m.pending_stage = Some(PendingStage::ConfirmingChain);
+                    m.zone_detail = None;
                     let tx = v.get("tx_hash").and_then(|x| x.as_str()).unwrap_or("");
                     let inner = serde_json::json!(
                         {"error": "", "secrets": [], "success": true, "tx_hash": tx})
@@ -429,11 +623,7 @@ fn parse_funded_cap(raw: Option<&str>) -> Result<usize, ApiError> {
 struct FundedClaim(String);
 
 impl FundedClaim {
-    fn take(
-        registry: &str,
-        live_count: usize,
-        raw_env: Option<&str>,
-    ) -> Result<Self, ApiError> {
+    fn take(registry: &str, live_count: usize, raw_env: Option<&str>) -> Result<Self, ApiError> {
         let cap = parse_funded_cap(raw_env)?;
         let mut map = lock(&FUNDED_IN_FLIGHT);
         let map = map.get_or_insert_with(std::collections::HashMap::new);
@@ -572,15 +762,21 @@ pub(crate) fn prepare_scoped(
     if let Some(rec) = records.iter().find(|r| {
         !r.quarantined && r.cache.state.is_live() && r.identity.rln_identifier == rln_id_hex
     }) {
-        return Ok(views::public_membership(&rec.hash, rec, false, false, false));
+        return Ok(views::public_membership(
+            &rec.hash, rec, false, false, false,
+        ));
     }
     if let Some(rec) = prepared_record(&records, rln_id_hex) {
         poller::ensure_running();
-        return Ok(views::public_membership(&rec.hash, &rec, false, false, false));
+        return Ok(views::public_membership(
+            &rec.hash, &rec, false, false, false,
+        ));
     }
     if let Some(rec) = reusable_failed_record(&records, rln_id_hex) {
         poller::ensure_running();
-        return Ok(views::public_membership(&rec.hash, &rec, false, false, false));
+        return Ok(views::public_membership(
+            &rec.hash, &rec, false, false, false,
+        ));
     }
     if !store.is_unlocked() {
         return Err(ApiError::new(
@@ -696,16 +892,12 @@ pub(crate) fn register_scoped(
             let prior = store.update_cache(&existing.hash, |m| {
                 m.state = MembershipState::Pending;
                 m.rate_limit = Some(rate_limit);
-                m.failed_reason = None;
-                m.retryable = None;
+                m.clear_failure();
+                m.pending_stage = Some(PendingStage::Submitting);
+                m.zone_detail = None;
                 m.confirm_deadline = Some(deadline);
             })?;
-            lifecycle::emit_transition(
-                &existing.hash,
-                &existing,
-                prior,
-                MembershipState::Pending,
-            );
+            lifecycle::emit_transition(&existing.hash, &existing, prior, MembershipState::Pending);
             (
                 existing.hash.clone(),
                 existing.identity.identity_commitment.clone(),
@@ -730,10 +922,13 @@ pub(crate) fn register_scoped(
                 submitted_at: now_unix(),
             };
             store.insert(&hash, identity, &credential, rate_limit)?;
-            if delegated.is_some() {
-                let deadline = delegated_confirm_deadline(now_unix());
-                store.update_cache(&hash, |m| m.confirm_deadline = Some(deadline))?;
-            }
+            let deadline = delegated.map(|_| delegated_confirm_deadline(now_unix()));
+            store.update_cache(&hash, |m| {
+                m.pending_stage = Some(PendingStage::Submitting);
+                if let Some(d) = deadline {
+                    m.confirm_deadline = Some(d);
+                }
+            })?;
             (hash, commitment_hex)
         }
     };
@@ -1058,12 +1253,28 @@ mod tests {
         let miss = |discovery: &str| {
             of(serde_json::json!({ "kind": "no_provider", "discovery": discovery, "error": "e" }))
         };
-        assert_eq!(miss("none_advertising"), Some(DiscoveryMiss("e".into())));
-        assert_eq!(miss("not_joined"), Some(DiscoveryMiss("e".into())));
+        assert_eq!(
+            miss("none_advertising"),
+            Some(DiscoveryMiss {
+                error: "e".into(),
+                error_code: "none_advertising".into(),
+                retryable: true,
+            })
+        );
+        assert_eq!(
+            miss("not_joined"),
+            Some(DiscoveryMiss {
+                error: "e".into(),
+                error_code: "not_joined".into(),
+                retryable: true,
+            })
+        );
         assert_eq!(
             miss("unavailable"),
             Some(Unavailable {
                 error: "e".into(),
+                error_code: "no_provider".into(),
+                error_origin: ErrorOrigin::Discovery,
                 retryable: false,
             })
         );
@@ -1071,6 +1282,8 @@ mod tests {
             of(serde_json::json!({ "kind": "no_provider", "error": "A: dial failed" })),
             Some(Unavailable {
                 error: "A: dial failed".into(),
+                error_code: "no_provider".into(),
+                error_origin: ErrorOrigin::Transport,
                 retryable: true,
             }),
             "found, and none reachable"
@@ -1080,18 +1293,33 @@ mod tests {
                 "kind": "refused", "reason": "auth_rejected",
                 "error": "no allocator advertises R/peer-any", "allocatorPeerId": "p",
             })),
-            Some(Failed("no allocator advertises R/peer-any".into()))
+            Some(Refused {
+                error: "no allocator advertises R/peer-any".into(),
+                error_code: "auth_rejected".into(),
+                allocator_reason: "no allocator advertises R/peer-any".into(),
+                retryable: false,
+            })
         );
         assert_eq!(
             of(serde_json::json!({
                 "kind": "refused", "reason": "credential_used",
                 "error": "credential already used: x", "allocatorPeerId": "p",
             })),
-            Some(CredentialUsed("credential already used: x".into()))
+            Some(CredentialUsed {
+                error: "credential already used: x".into(),
+                allocator_reason: "credential already used: x".into(),
+            })
         );
         assert_eq!(
             of(serde_json::json!({ "kind": "not_submitted", "error": "discovery not joined" })),
-            Some(Failed("discovery not joined".into()))
+            Some(Failed {
+                error: "discovery not joined".into(),
+                error_code: "not_submitted".into(),
+                error_origin: ErrorOrigin::Transport,
+                certainty: ErrorCertainty::DefinitelyNotSubmitted,
+                retryable: false,
+                allocator_reason: None,
+            })
         );
         assert_eq!(
             of(serde_json::json!({ "kind": "unconfirmed", "unconfirmed": true, "error": "u" })),
@@ -1124,7 +1352,14 @@ mod tests {
         );
         assert_eq!(
             of(serde_json::json!({ "kind": "auth_failed" })),
-            Some(Failed("auth_failed".into()))
+            Some(Failed {
+                error: "auth_failed".into(),
+                error_code: "auth_failed".into(),
+                error_origin: ErrorOrigin::AllocatorRefused,
+                certainty: ErrorCertainty::DefinitelyNotSubmitted,
+                retryable: false,
+                allocator_reason: None,
+            })
         );
         assert_eq!(
             of(serde_json::json!({ "leaf_index": 3, "allocatorPeerId": "p", "discovered": false })),
@@ -1652,6 +1887,8 @@ mod tests {
             AllocationFailure::of(&mut transient),
             Some(AllocationFailure::Unavailable {
                 error: "p: register_member refused: send_failed: sequencer: the transaction was not accepted".to_owned(),
+                error_code: "not_submitted".to_owned(),
+                error_origin: ErrorOrigin::Transport,
                 retryable: true,
             })
         );
@@ -1669,7 +1906,14 @@ mod tests {
             });
             assert_eq!(
                 AllocationFailure::of(&mut v),
-                Some(AllocationFailure::Failed(permanent_err.to_owned())),
+                Some(AllocationFailure::Failed {
+                    error: permanent_err.to_owned(),
+                    error_code: "not_submitted".to_owned(),
+                    error_origin: ErrorOrigin::Transport,
+                    certainty: ErrorCertainty::DefinitelyNotSubmitted,
+                    retryable: false,
+                    allocator_reason: None,
+                }),
                 "{permanent_err}"
             );
         }
@@ -1998,9 +2242,18 @@ mod tests {
 
     #[test]
     fn funded_cap_parser_validates_bounds_and_fails_closed() {
-        assert_eq!(parse_funded_cap(None).unwrap(), DEFAULT_MAX_FUNDED_PER_REGISTRY);
-        assert_eq!(parse_funded_cap(Some("")).unwrap(), DEFAULT_MAX_FUNDED_PER_REGISTRY);
-        assert_eq!(parse_funded_cap(Some("  ")).unwrap(), DEFAULT_MAX_FUNDED_PER_REGISTRY);
+        assert_eq!(
+            parse_funded_cap(None).unwrap(),
+            DEFAULT_MAX_FUNDED_PER_REGISTRY
+        );
+        assert_eq!(
+            parse_funded_cap(Some("")).unwrap(),
+            DEFAULT_MAX_FUNDED_PER_REGISTRY
+        );
+        assert_eq!(
+            parse_funded_cap(Some("  ")).unwrap(),
+            DEFAULT_MAX_FUNDED_PER_REGISTRY
+        );
         assert_eq!(parse_funded_cap(Some("0")).unwrap(), 0);
         assert_eq!(parse_funded_cap(Some("12")).unwrap(), 12);
         assert_eq!(
@@ -2016,8 +2269,7 @@ mod tests {
     #[test]
     fn funded_registration_stops_at_live_cap_without_minting_or_spending() {
         let _serial = crate::lock(&TEST_GLOBAL_LOCK);
-        let dir =
-            std::env::temp_dir().join(format!("rln-funded-cap-test-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("rln-funded-cap-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let (_imp, store) = imp_with_store(dir.clone());
         store.unlock("pw").unwrap();
@@ -2072,6 +2324,177 @@ mod tests {
         // Zero cap disallows funded registrations immediately.
         let err = FundedClaim::take(&registry_str, 0, Some("0")).unwrap_err();
         assert_eq!(err.kind, ErrorKind::Permanent);
+
+        sealed_store::store::publish(None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn delegated_refusals_and_grants_populate_structured_failure_and_pending_stage() {
+        let _serial = crate::lock(&TEST_GLOBAL_LOCK);
+        let dir = std::env::temp_dir().join(format!(
+            "rln-structured-refusal-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (_imp, store) = imp_with_store(dir.clone());
+        store.unlock("pw").unwrap();
+        let registry = format!("logos:local:{}", "7f".repeat(32));
+        let account = "7f".repeat(32);
+        let seed = |hash: &str, commitment: &str, secret: &str| {
+            seed_membership(
+                &store,
+                hash,
+                &registry,
+                &commitment.repeat(32),
+                "",
+                &secret.repeat(32),
+                MembershipState::Pending,
+                0,
+                100,
+            );
+            store
+                .update_cache(hash, |m| m.pending_stage = Some(PendingStage::Submitting))
+                .unwrap();
+        };
+
+        // 1. Allocator refusal strips "; before that: ..." and peer prefix for clean allocator_reason.
+        seed("h-refused", "61", "a1");
+        delegated_submit_callback(Arc::downgrade(&store), "h-refused".into(), account.clone())(Ok(
+            r#"{"kind":"refused","reason":"scope_not_served","allocatorPeerId":"16Uiu2Peer","error":"16Uiu2Peer: registry not served; before that: 16Uiu2Other: dial failed"}"#
+                .to_string(),
+        ));
+        let rec = store.membership("h-refused").unwrap();
+        assert_eq!(rec.cache.state, MembershipState::Failed);
+        assert_eq!(
+            rec.cache.failed_reason.as_deref(),
+            Some("allocation_failed: 16Uiu2Peer: registry not served; before that: 16Uiu2Other: dial failed")
+        );
+        assert_eq!(rec.cache.error_code.as_deref(), Some("scope_not_served"));
+        assert_eq!(rec.cache.error_origin, Some(ErrorOrigin::AllocatorRefused));
+        assert_eq!(
+            rec.cache.certainty,
+            Some(ErrorCertainty::DefinitelyNotSubmitted)
+        );
+        assert_eq!(rec.cache.retryable, Some(false));
+        assert_eq!(
+            rec.cache.allocator_reason.as_deref(),
+            Some("registry not served")
+        );
+        assert_eq!(rec.cache.pending_stage, None);
+
+        // 2. Credential used maps to allocator_refused with clean allocator_reason.
+        seed("h-cred", "62", "a2");
+        delegated_submit_callback(Arc::downgrade(&store), "h-cred".into(), account.clone())(Ok(
+            r#"{"kind":"refused","reason":"credential_used","allocatorPeerId":"p1","error":"p1: credential already used: abc"}"#
+                .to_string(),
+        ));
+        let rec = store.membership("h-cred").unwrap();
+        assert_eq!(rec.cache.error_code.as_deref(), Some("credential_used"));
+        assert_eq!(rec.cache.error_origin, Some(ErrorOrigin::AllocatorRefused));
+        assert_eq!(
+            rec.cache.certainty,
+            Some(ErrorCertainty::DefinitelyNotSubmitted)
+        );
+        assert_eq!(rec.cache.retryable, Some(false));
+        assert_eq!(
+            rec.cache.allocator_reason.as_deref(),
+            Some("credential already used: abc")
+        );
+
+        // 3. Discovery miss maps to discovery origin, retryable = true.
+        seed("h-disc", "63", "a3");
+        delegated_submit_callback(Arc::downgrade(&store), "h-disc".into(), account.clone())(Ok(
+            r#"{"kind":"no_provider","discovery":"not_joined","error":"no connected peers"}"#
+                .to_string(),
+        ));
+        let rec = store.membership("h-disc").unwrap();
+        assert_eq!(rec.cache.error_code.as_deref(), Some("not_joined"));
+        assert_eq!(rec.cache.error_origin, Some(ErrorOrigin::Discovery));
+        assert_eq!(
+            rec.cache.certainty,
+            Some(ErrorCertainty::DefinitelyNotSubmitted)
+        );
+        assert_eq!(rec.cache.retryable, Some(true));
+        assert_eq!(rec.cache.allocator_reason, None);
+
+        // 4. Discovery unavailable maps to discovery origin, retryable = false.
+        seed("h-disc-unavail", "64", "a4");
+        delegated_submit_callback(
+            Arc::downgrade(&store),
+            "h-disc-unavail".into(),
+            account.clone(),
+        )(Ok(
+            r#"{"kind":"no_provider","discovery":"unavailable","error":"no bootstrap peers"}"#
+                .to_string(),
+        ));
+        let rec = store.membership("h-disc-unavail").unwrap();
+        assert_eq!(rec.cache.error_code.as_deref(), Some("no_provider"));
+        assert_eq!(rec.cache.error_origin, Some(ErrorOrigin::Discovery));
+        assert_eq!(rec.cache.retryable, Some(false));
+
+        // 5. Transport no_provider without discovery maps to transport origin, retryable = true.
+        seed("h-trans", "65", "a5");
+        delegated_submit_callback(Arc::downgrade(&store), "h-trans".into(), account.clone())(Ok(
+            r#"{"kind":"no_provider","error":"dial failed"}"#.to_string(),
+        ));
+        let rec = store.membership("h-trans").unwrap();
+        assert_eq!(rec.cache.error_code.as_deref(), Some("no_provider"));
+        assert_eq!(rec.cache.error_origin, Some(ErrorOrigin::Transport));
+        assert_eq!(rec.cache.retryable, Some(true));
+
+        // 6. Config account mismatch maps to local origin.
+        seed("h-mismatch", "66", "a6");
+        let wrong_account = "88".repeat(32);
+        delegated_submit_callback(Arc::downgrade(&store), "h-mismatch".into(), account.clone())(
+            Ok(format!(
+                r#"{{"leaf_index":2,"config_account":"{wrong_account}"}}"#
+            )),
+        );
+        let rec = store.membership("h-mismatch").unwrap();
+        assert_eq!(rec.cache.state, MembershipState::Failed);
+        assert_eq!(
+            rec.cache.error_code.as_deref(),
+            Some("config_account_mismatch")
+        );
+        assert_eq!(rec.cache.error_origin, Some(ErrorOrigin::Local));
+        assert_eq!(
+            rec.cache.certainty,
+            Some(ErrorCertainty::DefinitelyNotSubmitted)
+        );
+
+        // 7. Successful grant moves pending_stage to confirming_chain.
+        seed("h-grant", "67", "a7");
+        delegated_submit_callback(Arc::downgrade(&store), "h-grant".into(), account)(Ok(format!(
+            r#"{{"leaf_index":5,"tx_hash":"ab","config_account":"{}"}}"#,
+            "7f".repeat(32)
+        )));
+        let rec = store.membership("h-grant").unwrap();
+        assert_eq!(rec.cache.state, MembershipState::Pending);
+        assert_eq!(rec.cache.pending_stage, Some(PendingStage::ConfirmingChain));
+
+        // 8. Funded submit acceptance moves pending_stage to confirming_chain; refusal sets chain error.
+        seed("h-funded-ok", "68", "a8");
+        funded_submit_callback(Arc::downgrade(&store), "h-funded-ok".into())(Ok(
+            r#"{"leaf_index":9,"pending":true,"tx_result":"{}"}"#.to_string(),
+        ));
+        let rec = store.membership("h-funded-ok").unwrap();
+        assert_eq!(rec.cache.state, MembershipState::Pending);
+        assert_eq!(rec.cache.pending_stage, Some(PendingStage::ConfirmingChain));
+
+        seed("h-funded-err", "69", "a9");
+        funded_submit_callback(Arc::downgrade(&store), "h-funded-err".into())(Ok(
+            r#"{"error":"insufficient_funds"}"#.to_string(),
+        ));
+        let rec = store.membership("h-funded-err").unwrap();
+        assert_eq!(rec.cache.state, MembershipState::Failed);
+        assert_eq!(rec.cache.error_code.as_deref(), Some("submit_failed"));
+        assert_eq!(rec.cache.error_origin, Some(ErrorOrigin::Chain));
+        assert_eq!(
+            rec.cache.certainty,
+            Some(ErrorCertainty::DefinitelyNotSubmitted)
+        );
+        assert_eq!(rec.cache.pending_stage, None);
 
         sealed_store::store::publish(None);
         let _ = std::fs::remove_dir_all(&dir);

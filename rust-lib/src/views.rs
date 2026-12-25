@@ -1,6 +1,8 @@
 use serde::Serialize;
 
-use crate::lifecycle::{MembershipRecord, MembershipState};
+use crate::lifecycle::{
+    CacheState, ErrorCertainty, ErrorOrigin, MembershipRecord, MembershipState, PendingStage,
+};
 
 #[derive(Serialize)]
 pub(crate) struct CredentialView<'a> {
@@ -9,13 +11,23 @@ pub(crate) struct CredentialView<'a> {
 
 #[derive(Serialize)]
 pub(crate) struct MembershipView<'a> {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    allocator_reason: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    certainty: Option<ErrorCertainty>,
     credential: CredentialView<'a>,
     #[serde(skip_serializing_if = "Option::is_none")]
     epoch_size_mismatch: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    error_code: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error_origin: Option<ErrorOrigin>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     failed_reason: Option<&'a str>,
     leaf_index: u64,
     membership_hash: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pending_stage: Option<PendingStage>,
     rate_limit: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
     rate_limit_mismatch: Option<bool>,
@@ -28,6 +40,8 @@ pub(crate) struct MembershipView<'a> {
     submitted_at: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
     tx_result: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    zone_detail: Option<&'a str>,
 }
 
 impl<'a> MembershipView<'a> {
@@ -40,35 +54,61 @@ impl<'a> MembershipView<'a> {
     ) -> Self {
         let cache = &record.cache;
         let identity = &record.identity;
-        let (failed_reason, retryable) = if quarantined {
-            (Some("metadata_tamper"), None)
+        let (failed_reason, retryable, error_code, error_origin, certainty, allocator_reason) =
+            if quarantined {
+                (
+                    Some("metadata_tamper"),
+                    None,
+                    Some("metadata_tamper"),
+                    Some(ErrorOrigin::Local),
+                    None,
+                    None,
+                )
+            } else if cache.failed_reason.is_some() {
+                (
+                    cache.failed_reason.as_deref(),
+                    cache.retryable,
+                    cache.error_code.as_deref(),
+                    cache.error_origin,
+                    cache.certainty,
+                    cache.allocator_reason.as_deref(),
+                )
+            } else {
+                (None, None, None, None, None, None)
+            };
+        let state = if quarantined {
+            MembershipState::Failed
         } else {
-            (
-                cache.failed_reason.as_deref(),
-                cache.failed_reason.as_ref().and(cache.retryable),
-            )
+            cache.state
+        };
+        let (pending_stage, zone_detail) = if state == MembershipState::Pending {
+            (cache.pending_stage, cache.zone_detail.as_deref())
+        } else {
+            (None, None)
         };
         MembershipView {
+            allocator_reason,
+            certainty,
             credential: CredentialView {
                 identity_commitment: &identity.identity_commitment,
             },
             epoch_size_mismatch: epoch_size_mismatch.then_some(true),
+            error_code,
+            error_origin,
             failed_reason,
             leaf_index: cache.leaf_index.unwrap_or(0),
             membership_hash: hash,
+            pending_stage,
             rate_limit: cache.rate_limit.unwrap_or(0),
             rate_limit_mismatch: rate_limit_mismatch.then_some(true),
             registry_id: &identity.registry_id,
             retryable,
             rln_identifier: (!identity.rln_identifier.is_empty())
                 .then_some(identity.rln_identifier.as_str()),
-            state: if quarantined {
-                MembershipState::Failed
-            } else {
-                cache.state
-            },
+            state,
             submitted_at: identity.submitted_at,
             tx_result: cache.tx_result.as_deref(),
+            zone_detail,
         }
     }
 }
@@ -106,6 +146,18 @@ pub(crate) struct MembershipStateView<'a> {
     failed_reason: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     retryable: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error_code: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error_origin: Option<ErrorOrigin>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    certainty: Option<ErrorCertainty>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    allocator_reason: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pending_stage: Option<PendingStage>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    zone_detail: Option<&'a str>,
 }
 
 #[derive(Serialize)]
@@ -190,12 +242,43 @@ impl<'a> MembershipStateView<'a> {
             state: MembershipState::Unknown,
             failed_reason: None,
             retryable: None,
+            error_code: None,
+            error_origin: None,
+            certainty: None,
+            allocator_reason: None,
+            pending_stage: None,
+            zone_detail: None,
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn with_failure(mut self, reason: Option<&'a str>, retryable: Option<bool>) -> Self {
         self.failed_reason = reason;
         self.retryable = retryable;
+        self
+    }
+
+    pub(crate) fn with_failure_from_cache(mut self, cache: &'a CacheState) -> Self {
+        if cache.failed_reason.is_some() {
+            self.failed_reason = cache.failed_reason.as_deref();
+            self.retryable = cache.retryable;
+            self.error_code = cache.error_code.as_deref();
+            self.error_origin = cache.error_origin;
+            self.certainty = cache.certainty;
+            self.allocator_reason = cache.allocator_reason.as_deref();
+        }
+        self
+    }
+
+    pub(crate) fn with_pending_stage(
+        mut self,
+        pending_stage: Option<PendingStage>,
+        zone_detail: Option<&'a str>,
+    ) -> Self {
+        if self.state == MembershipState::Pending {
+            self.pending_stage = pending_stage;
+            self.zone_detail = zone_detail;
+        }
         self
     }
 
@@ -220,6 +303,12 @@ impl<'a> MembershipStateView<'a> {
             state,
             failed_reason: None,
             retryable: None,
+            error_code: None,
+            error_origin: None,
+            certainty: None,
+            allocator_reason: None,
+            pending_stage: None,
+            zone_detail: None,
         }
     }
 }
@@ -511,8 +600,7 @@ mod tests {
                 failed_reason: Some("submit_failed: boom".to_string()),
                 retryable: Some(true),
                 tx_result: Some("tx-result-blob".to_string()),
-                first_active_at: None,
-                confirm_deadline: None,
+                ..lifecycle::CacheState::default()
             },
             alloc: rate_limit::AllocationState::default(),
             quarantined: false,
@@ -529,7 +617,7 @@ mod tests {
         assert_eq!(
             quarantined.to_string(),
             format!(
-                r#"{{"credential":{{"identity_commitment":"{commitment}"}},"failed_reason":"metadata_tamper","leaf_index":7,"membership_hash":"fixture-hash","rate_limit":300,"registry_id":"{registry}","rln_identifier":"{rln_identifier}","state":"failed","submitted_at":1234567890,"tx_result":"tx-result-blob"}}"#
+                r#"{{"credential":{{"identity_commitment":"{commitment}"}},"error_code":"metadata_tamper","error_origin":"local","failed_reason":"metadata_tamper","leaf_index":7,"membership_hash":"fixture-hash","rate_limit":300,"registry_id":"{registry}","rln_identifier":"{rln_identifier}","state":"failed","submitted_at":1234567890,"tx_result":"tx-result-blob"}}"#
             )
         );
 
@@ -577,5 +665,85 @@ mod tests {
                 .to_string(),
             r#"{"verdict":"duplicate"}"#
         );
+    }
+
+    #[test]
+    fn views_gate_pending_stage_and_structured_failure_fields_by_state() {
+        let commitment = "22".repeat(32);
+        let registry = format!("logos:local:{}", "cd".repeat(32));
+        let mut record = MembershipRecord {
+            hash: "stage-hash".to_string(),
+            identity: sealed_store::format::IdentityBlock {
+                registry_id: registry.clone(),
+                rln_identifier: String::new(),
+                identity_commitment: commitment,
+                submitted_at: 1_700_000_000,
+            },
+            cache: lifecycle::CacheState {
+                state: MembershipState::Pending,
+                leaf_index: Some(4),
+                rate_limit: Some(100),
+                pending_stage: Some(PendingStage::AwaitingZone),
+                zone_detail: Some("RLN zone not ready".to_string()),
+                // Even if stale failure fields existed without failed_reason, they must not appear.
+                error_code: Some("stale".to_string()),
+                error_origin: Some(ErrorOrigin::Chain),
+                ..lifecycle::CacheState::default()
+            },
+            alloc: rate_limit::AllocationState::default(),
+            quarantined: false,
+        };
+
+        let pending_view = public_membership("stage-hash", &record, false, false, false);
+        assert_eq!(pending_view["pending_stage"], "awaiting_zone");
+        assert_eq!(pending_view["zone_detail"], "RLN zone not ready");
+        assert!(pending_view.get("error_code").is_none());
+        assert!(pending_view.get("error_origin").is_none());
+
+        let pending_state = MembershipStateView::resolved(
+            "stage-hash",
+            &registry,
+            MembershipState::Pending,
+            4,
+            100,
+        )
+        .with_failure_from_cache(&record.cache)
+        .with_pending_stage(
+            record.cache.pending_stage,
+            record.cache.zone_detail.as_deref(),
+        );
+        let pending_state_json = serde_json::to_value(&pending_state).unwrap();
+        assert_eq!(pending_state_json["pending_stage"], "awaiting_zone");
+        assert_eq!(pending_state_json["zone_detail"], "RLN zone not ready");
+        assert!(pending_state_json.get("error_code").is_none());
+
+        // When Failed, pending_stage and zone_detail are omitted and structured failure fields appear.
+        record.cache.set_failure(lifecycle::FailureDetails {
+            failed_reason: "allocation_failed: p: scope not served".to_string(),
+            retryable: Some(false),
+            error_code: Some("scope_not_served".to_string()),
+            error_origin: Some(ErrorOrigin::AllocatorRefused),
+            certainty: Some(ErrorCertainty::DefinitelyNotSubmitted),
+            allocator_reason: Some("scope not served".to_string()),
+        });
+        let failed_view = public_membership("stage-hash", &record, false, false, false);
+        assert_eq!(failed_view["error_code"], "scope_not_served");
+        assert_eq!(failed_view["error_origin"], "allocator_refused");
+        assert_eq!(failed_view["certainty"], "definitely_not_submitted");
+        assert_eq!(failed_view["allocator_reason"], "scope not served");
+        assert!(failed_view.get("pending_stage").is_none());
+        assert!(failed_view.get("zone_detail").is_none());
+
+        let failed_state =
+            MembershipStateView::resolved("stage-hash", &registry, MembershipState::Failed, 4, 100)
+                .with_failure_from_cache(&record.cache)
+                .with_pending_stage(Some(PendingStage::AwaitingZone), Some("ignored"));
+        let failed_state_json = serde_json::to_value(&failed_state).unwrap();
+        assert_eq!(failed_state_json["error_code"], "scope_not_served");
+        assert_eq!(failed_state_json["error_origin"], "allocator_refused");
+        assert_eq!(failed_state_json["certainty"], "definitely_not_submitted");
+        assert_eq!(failed_state_json["allocator_reason"], "scope not served");
+        assert!(failed_state_json.get("pending_stage").is_none());
+        assert!(failed_state_json.get("zone_detail").is_none());
     }
 }
