@@ -96,7 +96,7 @@ pub(crate) fn is_retryable_submit_error(e: &ApiError) -> bool {
 pub(crate) const ALLOCATION_FAILED: &str = "allocation_failed";
 
 #[derive(Debug, PartialEq, Eq)]
-enum AllocationFailure {
+pub(crate) enum AllocationFailure {
     Unconfirmed { error: String, timeout: bool },
     DiscoveryMiss(String),
     Unavailable { error: String, retryable: bool },
@@ -118,7 +118,7 @@ fn is_transient_not_submitted(error: &str) -> bool {
 }
 
 impl AllocationFailure {
-    fn of(reply: &mut serde_json::Value) -> Option<Self> {
+    pub(crate) fn of(reply: &mut serde_json::Value) -> Option<Self> {
         reply.get("kind")?;
         let error = reply.get_mut("error").map(serde_json::Value::take);
         let kind = reply
@@ -151,6 +151,10 @@ impl AllocationFailure {
                 error,
                 retryable: true,
             },
+            ("not_submitted", _, Some("queue_full" | "unknown_job")) => Self::Unavailable {
+                error,
+                retryable: true,
+            },
             ("not_submitted", _, _) if is_transient_not_submitted(&error) => Self::Unavailable {
                 error,
                 retryable: true,
@@ -165,11 +169,21 @@ impl AllocationFailure {
     }
 }
 
-fn fail_pending(m: &mut CacheState, error: &str) {
+pub(crate) fn fail_pending(m: &mut CacheState, error: &str) {
     if m.state == MembershipState::Pending {
         m.state = MembershipState::Failed;
         m.failed_reason = Some(format!("{ALLOCATION_FAILED}: {error}"));
+        m.pending_allocation = None;
     }
+}
+
+pub(crate) fn encode_delegated_tx_result(leaf_index: Option<u64>, tx_hash: &str) -> String {
+    let inner = serde_json::json!(
+        {"error": "", "secrets": [], "success": true, "tx_hash": tx_hash})
+    .to_string();
+    serde_json::json!(
+        {"leaf_index": leaf_index.unwrap_or(0), "pending": true, "tx_result": inner})
+    .to_string()
 }
 
 pub(crate) fn register_refusal(reply: &str) -> Option<String> {
@@ -249,6 +263,7 @@ pub(crate) fn delegated_submit_callback(
         };
         let before = store.membership(&hash);
         let mut reopened = false;
+        let mut accepted = false;
         let update = store.update_cache(&hash, |m| match result {
             Ok(reply) => match serde_json::from_str::<serde_json::Value>(&reply) {
                 Ok(mut v) => {
@@ -347,6 +362,70 @@ pub(crate) fn delegated_submit_callback(
                         None => {}
                     }
                     note_granted_by(&hash, &v);
+                    if v.get("status").and_then(|x| x.as_str()) == Some("accepted") {
+                        if m.state != MembershipState::Pending {
+                            return;
+                        }
+                        let job_id = v
+                            .get("jobId")
+                            .and_then(|x| x.as_str())
+                            .unwrap_or_default()
+                            .trim()
+                            .to_owned();
+                        let allocator_peer_id = v
+                            .get("allocatorPeerId")
+                            .and_then(|x| x.as_str())
+                            .unwrap_or_default()
+                            .trim()
+                            .to_owned();
+                        let allocator_addrs: Vec<String> = v
+                            .get("addrs")
+                            .and_then(|x| x.as_array())
+                            .map(|arr| {
+                                arr.iter()
+                                    .filter_map(|a| {
+                                        a.as_str().map(str::trim).filter(|s| !s.is_empty())
+                                    })
+                                    .map(str::to_owned)
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        let discovered = v
+                            .get("discovered")
+                            .and_then(|x| x.as_bool())
+                            .unwrap_or(false);
+                        let poll_after_ms = v.get("pollAfterMs").and_then(|x| x.as_u64());
+                        let stage = v
+                            .get("stage")
+                            .and_then(|x| x.as_str())
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_owned);
+                        let tx_hash = v
+                            .get("txHash")
+                            .or_else(|| v.get("tx_hash"))
+                            .and_then(|x| x.as_str())
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_owned);
+                        if let Some(tx) = &tx_hash {
+                            m.tx_result = Some(encode_delegated_tx_result(m.leaf_index, tx));
+                        }
+                        if !job_id.is_empty()
+                            && !allocator_peer_id.is_empty()
+                            && !allocator_addrs.is_empty()
+                        {
+                            m.pending_allocation = Some(lifecycle::PendingAllocation {
+                                job_id,
+                                allocator_peer_id,
+                                allocator_addrs,
+                                discovered,
+                                poll_after_ms,
+                                stage,
+                                tx_hash,
+                            });
+                            accepted = true;
+                        }
+                        return;
+                    }
                     match m.state {
                         MembershipState::Pending => {}
                         MembershipState::Failed
@@ -359,18 +438,16 @@ pub(crate) fn delegated_submit_callback(
                         }
                         _ => return,
                     }
+                    m.pending_allocation = None;
                     if let Some(leaf) = v.get("leaf_index").and_then(|x| x.as_u64()) {
                         m.leaf_index = Some(leaf);
                     }
-                    let tx = v.get("tx_hash").and_then(|x| x.as_str()).unwrap_or("");
-                    let inner = serde_json::json!(
-                        {"error": "", "secrets": [], "success": true, "tx_hash": tx})
-                    .to_string();
-                    m.tx_result = Some(
-                        serde_json::json!(
-                            {"leaf_index": m.leaf_index.unwrap_or(0), "pending": true, "tx_result": inner})
-                        .to_string(),
-                    );
+                    let tx = v
+                        .get("tx_hash")
+                        .or_else(|| v.get("txHash"))
+                        .and_then(|x| x.as_str())
+                        .unwrap_or("");
+                    m.tx_result = Some(encode_delegated_tx_result(m.leaf_index, tx));
                 }
                 Err(parse) => {
                     eprintln!(
@@ -388,7 +465,7 @@ pub(crate) fn delegated_submit_callback(
                 return;
             }
         };
-        if reopened {
+        if reopened || accepted {
             poller::ensure_running();
         }
         if let (Some(before), Some(after)) = (before, store.membership(&hash)) {
@@ -699,6 +776,7 @@ pub(crate) fn register_scoped(
                 m.failed_reason = None;
                 m.retryable = None;
                 m.confirm_deadline = Some(deadline);
+                m.pending_allocation = None;
             })?;
             lifecycle::emit_transition(
                 &existing.hash,
@@ -739,7 +817,7 @@ pub(crate) fn register_scoped(
     };
 
     let submit = match delegated {
-        Some(d) => provider::allocation_request_async(
+        Some(d) => provider::allocation_submit_async(
             &delegated_request_args(d, &commitment_hex, rate_limit, &registry.account),
             delegated_submit_callback(
                 Arc::downgrade(&store),
@@ -1423,7 +1501,7 @@ mod tests {
         let [(method, args)] = sent.as_slice() else {
             panic!("one call expected: {sent:?}");
         };
-        assert_eq!(method, "request");
+        assert_eq!(method, "submit");
         assert_eq!(args["authType"], "peer-any", "got: {args}");
         for key in ["authPayload", "authProvider", "authArgs"] {
             assert!(args.get(key).is_none(), "{key} must stay absent: {args}");

@@ -252,26 +252,43 @@ pub(crate) fn select_networks(tracked: &[String]) {
 }
 
 pub(crate) const ALLOCATION_REQUEST_TIMEOUT: Duration = Duration::from_secs(510);
+pub(crate) const ALLOCATION_SUBMIT_TIMEOUT: Duration = Duration::from_secs(160);
+pub(crate) const ALLOCATION_STATUS_TIMEOUT: Duration = Duration::from_secs(20);
 
 fn allocation_client() -> &'static MembershipAllocationClientModuleClient {
     LazyLock::force(&ALLOCATION_CLIENT)
 }
 
-pub(crate) fn allocation_request_async(
+pub(crate) fn allocation_submit_async(
     args_json: &str,
     on_done: RegisterCallback,
 ) -> Result<(), ApiError> {
     #[cfg(test)]
     if let Some(allocator) = lock(&crate::test_support::INSTALLED_ALLOCATOR).as_ref() {
         let args = serde_json::from_str(args_json).unwrap_or(serde_json::Value::Null);
-        let reply = allocator("request", &args)?;
+        let reply = allocator("submit", &args)?;
         on_done(Ok(reply));
         return Ok(());
     }
     let client = allocation_client();
-    dispatch_recorded("request", on_done, |done| {
-        client.request_async_with_timeout(args_json, ALLOCATION_REQUEST_TIMEOUT, done)
+    dispatch_recorded("submit", on_done, |done| {
+        client.submit_async_with_timeout(args_json, ALLOCATION_SUBMIT_TIMEOUT, done)
     })
+}
+
+pub(crate) fn allocation_status(args: &serde_json::Value) -> Result<String, ApiError> {
+    #[cfg(test)]
+    if let Some(allocator) = lock(&crate::test_support::INSTALLED_ALLOCATOR).as_ref() {
+        return allocator("status", args);
+    }
+    let client = allocation_client();
+    let args_json = args.to_string();
+    read_reply(
+        "status",
+        await_reply("status", ALLOCATION_STATUS_TIMEOUT, |done| {
+            client.status_async_with_timeout(&args_json, ALLOCATION_STATUS_TIMEOUT, done)
+        }),
+    )
 }
 
 pub(crate) const ALLOCATOR_DISCOVER_TIMEOUT: Duration = Duration::from_secs(130);

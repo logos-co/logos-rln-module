@@ -513,6 +513,7 @@ mod tests {
                 tx_result: Some("tx-result-blob".to_string()),
                 first_active_at: None,
                 confirm_deadline: None,
+                pending_allocation: None,
             },
             alloc: rate_limit::AllocationState::default(),
             quarantined: false,
