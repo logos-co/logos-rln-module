@@ -50,6 +50,22 @@ pub(crate) struct StoredCredential {
 
 pub const CONFIRMATION_WINDOW_SECS: u64 = 300;
 
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct PendingAllocation {
+    pub job_id: String,
+    pub allocator_peer_id: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub allocator_addrs: Vec<String>,
+    #[serde(default)]
+    pub discovered: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub poll_after_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stage: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tx_hash: Option<String>,
+}
+
 #[derive(Serialize, Deserialize, Clone, PartialEq)]
 pub struct CacheState {
     pub state: MembershipState,
@@ -67,6 +83,8 @@ pub struct CacheState {
     pub first_active_at: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub confirm_deadline: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_allocation: Option<PendingAllocation>,
 }
 
 impl Default for CacheState {
@@ -80,6 +98,7 @@ impl Default for CacheState {
             tx_result: None,
             first_active_at: None,
             confirm_deadline: None,
+            pending_allocation: None,
         }
     }
 }
@@ -89,6 +108,7 @@ impl CacheState {
         self.state = MembershipState::Failed;
         self.failed_reason = Some(format!("submit_failed: {message}"));
         self.retryable = Some(retryable);
+        self.pending_allocation = None;
     }
 
     pub(crate) fn record_async_submit_error(&mut self, message: &str, retryable: bool) {
@@ -276,14 +296,10 @@ pub(crate) fn take_allocation_outcome(hash: &str) -> Option<AllocationNote> {
         .and_then(|m| m.remove(hash))
 }
 
-pub(crate) fn note_granted_by(hash: &str, reply: &serde_json::Value) {
-    let Some(peer) = reply.get("allocatorPeerId").and_then(|p| p.as_str()) else {
+pub(crate) fn note_granted_by_peer(hash: &str, peer: &str, discovered: bool) {
+    if peer.is_empty() {
         return;
-    };
-    let discovered = reply
-        .get("discovered")
-        .and_then(|d| d.as_bool())
-        .unwrap_or(false);
+    }
     let who = if discovered {
         format!("{peer} (discovered)")
     } else {
@@ -292,6 +308,17 @@ pub(crate) fn note_granted_by(hash: &str, reply: &serde_json::Value) {
     crate::util::lock(&GRANTED_BY)
         .get_or_insert_with(std::collections::HashMap::new)
         .insert(hash.to_owned(), who);
+}
+
+pub(crate) fn note_granted_by(hash: &str, reply: &serde_json::Value) {
+    let Some(peer) = reply.get("allocatorPeerId").and_then(|p| p.as_str()) else {
+        return;
+    };
+    let discovered = reply
+        .get("discovered")
+        .and_then(|d| d.as_bool())
+        .unwrap_or(false);
+    note_granted_by_peer(hash, peer, discovered);
 }
 
 pub(crate) fn granted_by(hash: &str) -> Option<String> {

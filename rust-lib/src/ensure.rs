@@ -1225,6 +1225,7 @@ fn settle_live(registry: &registry_id::CanonicalRegistryId, mine: u64) -> Live {
         }
         if !saw_pending {
             saw_pending = true;
+            crate::poller::ensure_running();
             record(
                 &registry.canonical,
                 Step::Delegating,
@@ -2089,7 +2090,7 @@ mod tests {
             let (requests, probes) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
             let (r, p, at) = (Arc::clone(&requests), Arc::clone(&probes), registry.clone());
             crate::test_support::install_allocator(Box::new(move |method, args| {
-                let n = if method == "request" { &r } else { &p }.fetch_add(1, Ordering::SeqCst);
+                let n = if method == "submit" { &r } else { &p }.fetch_add(1, Ordering::SeqCst);
                 answers(method, n, args, &at)
             }));
             DiscoveryPass {
@@ -2144,8 +2145,8 @@ mod tests {
             "funded-grace",
             1_000_000_000_000,
             Box::new(|method, n, args, _| match (method, n) {
-                ("request", 0) => missed("none_advertising"),
-                ("request", _) => granted(args),
+                ("submit", 0) => missed("none_advertising"),
+                ("submit", _) => granted(args),
                 _ => listed(1),
             }),
         );
@@ -2172,8 +2173,8 @@ mod tests {
             "unfunded",
             0,
             Box::new(move |method, n, args, registry| match (method, n) {
-                ("request", 0) => missed("not_joined"),
-                ("request", _) => {
+                ("submit", 0) => missed("not_joined"),
+                ("submit", _) => {
                     *crate::lock(&saw) = ensure::progress(registry).and_then(|p| p.fallback_reason);
                     granted(args)
                 }
@@ -2203,11 +2204,11 @@ mod tests {
     fn discovery_unavailable_is_asked_once_and_paid_for() {
         let _serial = crate::lock(&TEST_GLOBAL_LOCK);
         let unavailable: Box<Answers> = Box::new(|method, _, _, _| match method {
-            "request" => missed("unavailable"),
+            "submit" => missed("unavailable"),
             _ => listed(1),
         });
         let refused: Box<Answers> = Box::new(|method, _, _, _| match method {
-            "request" => Ok(serde_json::json!({
+            "submit" => Ok(serde_json::json!({
                 "kind": "refused", "reason": "auth_rejected",
                 "error": "no allocator advertises R/peer-any; discovery not joined",
                 "allocatorPeerId": "p", "discovered": true,
@@ -2259,7 +2260,7 @@ mod tests {
             "probe-unavailable",
             1_000_000_000_000,
             Box::new(|method, _, _, _| match method {
-                "request" => missed("none_advertising"),
+                "submit" => missed("none_advertising"),
                 _ => Ok(serde_json::json!({
                     "kind": "no_provider", "error": "libp2p down",
                 })
@@ -2298,7 +2299,7 @@ mod tests {
             Box::new(move |method, _, args, _| {
                 crate::lock(&saw).push((method.to_string(), args["authType"].clone()));
                 match method {
-                    "request" => granted(args),
+                    "submit" => granted(args),
                     _ => listed(1),
                 }
             }),
@@ -2313,7 +2314,7 @@ mod tests {
             *crate::lock(&seen),
             [
                 ("discover".to_string(), serde_json::json!("peer-any")),
-                ("request".to_string(), serde_json::json!("peer-any")),
+                ("submit".to_string(), serde_json::json!("peer-any")),
             ]
         );
     }
@@ -2326,7 +2327,7 @@ mod tests {
             "default-miss",
             1_000_000_000_000,
             Box::new(|method, _, args, _| match method {
-                "request" => granted(args),
+                "submit" => granted(args),
                 _ => listed(0),
             }),
         );
@@ -2353,7 +2354,7 @@ mod tests {
             "default-gone",
             1_000_000_000_000,
             Box::new(|method, _, args, _| match method {
-                "request" => granted(args),
+                "submit" => granted(args),
                 _ => Ok(serde_json::json!({
                     "kind": "no_provider",
                     "error": "discovery unavailable: discoRegisterInterest: No libp2p context",
@@ -2391,7 +2392,7 @@ mod tests {
             "pinned",
             1_000_000_000_000,
             Box::new(|method, _, _, _| match method {
-                "request" => missed("none_advertising"),
+                "submit" => missed("none_advertising"),
                 _ => listed(1),
             }),
         );
@@ -2552,7 +2553,7 @@ mod tests {
             "reuse-timeout",
             0,
             Box::new(move |method, n, args, registry| match (method, n) {
-                ("request", 0) => {
+                ("submit", 0) => {
                     crate::lock(&seen)
                         .push(args["identityCommitment"].as_str().unwrap().to_owned());
                     // Simulate client read timeout followed by confirmation window elapsing.
@@ -2575,7 +2576,7 @@ mod tests {
                     })
                     .to_string())
                 }
-                ("request", _) => {
+                ("submit", _) => {
                     crate::lock(&seen)
                         .push(args["identityCommitment"].as_str().unwrap().to_owned());
                     *crate::lock(&saw_code) = ensure::progress(registry).and_then(|p| p.fallback_code);
@@ -2932,7 +2933,7 @@ mod tests {
             "not-submitted-retry",
             0,
             Box::new(move |method, call, args, registry| match (method, call) {
-                ("request", 0) => {
+                ("submit", 0) => {
                     crate::lock(&seen)
                         .push(args["identityCommitment"].as_str().unwrap().to_owned());
                     Ok(serde_json::json!({
@@ -2943,7 +2944,7 @@ mod tests {
                     })
                     .to_string())
                 }
-                ("request", _) => {
+                ("submit", _) => {
                     crate::lock(&seen)
                         .push(args["identityCommitment"].as_str().unwrap().to_owned());
                     *crate::lock(&saw_code) = ensure::progress(registry).and_then(|p| p.fallback_code);

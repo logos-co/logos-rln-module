@@ -8,21 +8,47 @@ use crate::sealed_store::store as sealed;
 use crate::worker;
 
 const TICK: Duration = Duration::from_secs(15);
+const DEFAULT_ALLOCATION_POLL: Duration = Duration::from_secs(2);
 const REFRESH_EVERY: u32 = 4;
 
 pub(crate) fn ensure_running() {
     worker::ensure(worker::Slot::Poller, "rln-poller", run_loop);
 }
 
+fn next_poll_wait() -> Option<Duration> {
+    let store = sealed::current()?;
+    let min_ms = store
+        .pending_records()
+        .into_iter()
+        .filter_map(|r| {
+            r.cache
+                .pending_allocation
+                .as_ref()
+                .map(|pa| pa.poll_after_ms.unwrap_or(DEFAULT_ALLOCATION_POLL.as_millis() as u64))
+        })
+        .min()?;
+    Some(Duration::from_millis(min_ms.clamp(1_000, 5_000)))
+}
+
 pub(crate) fn run_loop(my_gen: u64) {
     let mut tick_no: u32 = 0;
+    let mut elapsed = Duration::ZERO;
     loop {
-        if !worker::wait_tick(my_gen, TICK) {
+        let wait = next_poll_wait()
+            .map(|fast| fast.min(TICK.saturating_sub(elapsed).max(Duration::from_secs(1))))
+            .unwrap_or_else(|| TICK.saturating_sub(elapsed).max(Duration::from_secs(1)));
+        if !worker::wait_tick(my_gen, wait) {
             return;
         }
-        tick_no = tick_no.wrapping_add(1);
-        let refresh = tick_no.is_multiple_of(REFRESH_EVERY);
-        tick(refresh);
+        elapsed = elapsed.saturating_add(wait);
+        if elapsed >= TICK {
+            elapsed = Duration::ZERO;
+            tick_no = tick_no.wrapping_add(1);
+            let refresh = tick_no.is_multiple_of(REFRESH_EVERY);
+            tick(refresh);
+        } else {
+            poll_pending_allocations();
+        }
     }
 }
 
@@ -95,6 +121,7 @@ fn apply_observed(
         m.rate_limit = Some(pm.rate_limit);
         m.failed_reason = None;
         m.retryable = None;
+        m.pending_allocation = None;
     })
 }
 
@@ -160,10 +187,232 @@ fn confirm_on_zone(record: &MembershipRecord, pm: &ProviderMembership) {
     }
 }
 
+pub(crate) fn poll_pending_allocations() {
+    if crate::worker::is_stopped() {
+        return;
+    }
+    let Some(store) = sealed::current() else {
+        return;
+    };
+    for record in store.pending_records() {
+        let Some(pa) = record.cache.pending_allocation.clone() else {
+            continue;
+        };
+        let hash = &record.hash;
+        lifecycle::note_granted_by_peer(hash, &pa.allocator_peer_id, pa.discovered);
+        if pa.allocator_peer_id.is_empty() || pa.allocator_addrs.is_empty() {
+            continue;
+        }
+        let Ok(registry) = registry_id::parse(&record.identity.registry_id) else {
+            continue;
+        };
+        let bootstrap_peers = crate::config::allocator_for(&registry)
+            .map(|d| d.bootstrap_peers)
+            .filter(|p| !p.is_empty())
+            .unwrap_or_else(|| crate::allocator_networks::bootstrap_peers(&registry));
+        let mut args = serde_json::json!({
+            "identityCommitment": record.identity.identity_commitment,
+            "config": registry.account,
+            "jobId": pa.job_id,
+            "allocatorPeerId": pa.allocator_peer_id,
+            "allocatorMultiaddrs": pa.allocator_addrs,
+            "discovered": pa.discovered,
+        });
+        if let Some(rate) = record.cache.rate_limit.filter(|&r| r > 0) {
+            args["rate"] = rate.into();
+        }
+        if !bootstrap_peers.is_empty() {
+            args["bootstrapPeers"] = bootstrap_peers.into();
+        }
+
+        let raw = match crate::provider::allocation_status(&args) {
+            Ok(r) => r,
+            Err(e) => {
+                eprintln!(
+                    "membership poller: allocation status for {hash} failed (will retry): {}",
+                    e.message
+                );
+                continue;
+            }
+        };
+        let Ok(mut v) = serde_json::from_str::<serde_json::Value>(&raw) else {
+            eprintln!("membership poller: unparseable allocation status for {hash}: {raw}");
+            continue;
+        };
+
+        if v.get("kind").is_some() {
+            let kind = v
+                .get("kind")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or_default();
+            let reason = v.get("reason").and_then(serde_json::Value::as_str);
+            // Transient inability to reach the allocator during a poll of an already-accepted
+            // job leaves the record Pending so later polls or chain/zone observation settle it.
+            if kind == "no_provider"
+                || (kind == "unconfirmed" && matches!(reason, Some("timeout" | "read_failed")))
+            {
+                continue;
+            }
+            let Some(failure) = crate::register::AllocationFailure::of(&mut v) else {
+                continue;
+            };
+            match failure {
+                crate::register::AllocationFailure::Unconfirmed { error, .. } => {
+                    let clamped = crate::util::now_unix()
+                        .saturating_add(lifecycle::CONFIRMATION_WINDOW_SECS);
+                    let _ = write_if_still(hash, MembershipState::Pending, |m| {
+                        m.confirm_deadline = Some(match m.confirm_deadline {
+                            Some(existing) => existing.min(clamped),
+                            None => clamped,
+                        });
+                    });
+                    lifecycle::note_allocation_outcome(
+                        hash,
+                        lifecycle::AllocationNote {
+                            code: lifecycle::FallbackCode::Timeout,
+                            retryable: true,
+                            detail: Some(error),
+                        },
+                    );
+                }
+                crate::register::AllocationFailure::Unavailable { error, retryable } => {
+                    lifecycle::note_allocation_outcome(
+                        hash,
+                        lifecycle::AllocationNote {
+                            code: lifecycle::FallbackCode::Unavailable,
+                            retryable,
+                            detail: None,
+                        },
+                    );
+                    if let Ok(Some(prior)) = write_if_still(hash, MembershipState::Pending, |m| {
+                        crate::register::fail_pending(m, &error);
+                    }) {
+                        lifecycle::emit_transition(hash, &record, prior, MembershipState::Failed);
+                    }
+                }
+                crate::register::AllocationFailure::CredentialUsed(msg) => {
+                    lifecycle::note_allocation_outcome(
+                        hash,
+                        lifecycle::AllocationNote {
+                            code: lifecycle::FallbackCode::CredentialUsed,
+                            retryable: false,
+                            detail: None,
+                        },
+                    );
+                    if let Ok(Some(prior)) = write_if_still(hash, MembershipState::Pending, |m| {
+                        crate::register::fail_pending(m, &msg);
+                    }) {
+                        lifecycle::emit_transition(hash, &record, prior, MembershipState::Failed);
+                    }
+                }
+                crate::register::AllocationFailure::DiscoveryMiss(msg)
+                | crate::register::AllocationFailure::Failed(msg) => {
+                    lifecycle::note_allocation_outcome(
+                        hash,
+                        lifecycle::AllocationNote {
+                            code: lifecycle::FallbackCode::Refused,
+                            retryable: false,
+                            detail: None,
+                        },
+                    );
+                    if let Ok(Some(prior)) = write_if_still(hash, MembershipState::Pending, |m| {
+                        crate::register::fail_pending(m, &msg);
+                    }) {
+                        lifecycle::emit_transition(hash, &record, prior, MembershipState::Failed);
+                    }
+                }
+            }
+            continue;
+        }
+
+        if v.get("status").and_then(|x| x.as_str()) == Some("accepted") {
+            let poll_after_ms = v.get("pollAfterMs").and_then(|x| x.as_u64());
+            let stage = v
+                .get("stage")
+                .and_then(|x| x.as_str())
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            let tx_hash = v
+                .get("txHash")
+                .or_else(|| v.get("tx_hash"))
+                .and_then(|x| x.as_str())
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            let _ = write_if_still(hash, MembershipState::Pending, |m| {
+                if let Some(tx) = &tx_hash {
+                    m.tx_result = Some(crate::register::encode_delegated_tx_result(
+                        m.leaf_index,
+                        tx,
+                    ));
+                }
+                if let Some(existing) = m.pending_allocation.as_mut() {
+                    if poll_after_ms.is_some() {
+                        existing.poll_after_ms = poll_after_ms;
+                    }
+                    if stage.is_some() {
+                        existing.stage = stage;
+                    }
+                    if tx_hash.is_some() {
+                        existing.tx_hash = tx_hash;
+                    }
+                }
+            });
+            continue;
+        }
+
+        if let Some(got) = v
+            .get("config_account")
+            .and_then(|x| x.as_str())
+            .filter(|got| !got.eq_ignore_ascii_case(&registry.account))
+        {
+            let why = format!("registered on {got}, not {}", registry.account);
+            lifecycle::note_allocation_outcome(
+                hash,
+                lifecycle::AllocationNote {
+                    code: lifecycle::FallbackCode::Refused,
+                    retryable: false,
+                    detail: None,
+                },
+            );
+            if let Ok(Some(prior)) = write_if_still(hash, MembershipState::Pending, |m| {
+                crate::register::fail_pending(m, &why);
+            }) {
+                lifecycle::emit_transition(hash, &record, prior, MembershipState::Failed);
+            }
+            continue;
+        }
+
+        lifecycle::note_granted_by(hash, &v);
+        let leaf = v.get("leaf_index").and_then(|x| x.as_u64());
+        let tx = v
+            .get("tx_hash")
+            .or_else(|| v.get("txHash"))
+            .and_then(|x| x.as_str())
+            .unwrap_or("");
+        let _ = write_if_still(hash, MembershipState::Pending, |m| {
+            if let Some(l) = leaf {
+                m.leaf_index = Some(l);
+            }
+            m.tx_result = Some(crate::register::encode_delegated_tx_result(m.leaf_index, tx));
+            m.pending_allocation = None;
+        });
+        if let Some(updated) = store.membership(hash) {
+            if updated.cache.state == MembershipState::Pending {
+                if let Some(Some(pm)) = observe(&updated) {
+                    if pm.state.is_usable() {
+                        confirm_on_zone(&updated, &pm);
+                    }
+                }
+            }
+        }
+    }
+}
+
 fn tick(refresh_states: bool) {
     if crate::worker::is_stopped() {
         return;
     }
+    poll_pending_allocations();
     let pending = match sealed::current() {
         Some(store) => store.pending_records(),
         None => return,
@@ -192,6 +441,7 @@ fn tick(refresh_states: bool) {
                     m.state = MembershipState::Failed;
                     m.failed_reason = Some("confirmation_window_elapsed".to_string());
                     m.retryable = Some(true);
+                    m.pending_allocation = None;
                 });
                 match result {
                     Err(e) => eprintln!("membership poller: fail update failed: {}", e.message),
@@ -886,6 +1136,238 @@ mod tests {
         assert!(rec.cache.first_active_at.is_some());
         assert!(store.prepared_records().is_empty());
 
+        crate::sealed_store::store::publish(None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pending_allocation_survives_restart_and_confirms_through_status_or_chain_fallback() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        use crate::generated::RlnModule;
+        use crate::test_support::opts_arr;
+
+        let _serial = crate::lock(&TEST_GLOBAL_LOCK);
+        crate::worker::reset_for_test();
+        let dir = std::env::temp_dir().join(format!(
+            "rln-poller-async-alloc-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (imp, store) = imp_with_store(dir.clone());
+        assert!(imp
+            .unlock_keystore("pw".into())
+            .contains(r#""unlocked":true"#));
+
+        let registry = "fakens:local:asyncalloc".to_string();
+        crate::test_support::install_backend(fake::backend(
+            FakeTree::default(),
+            FakeRegistry {
+                membership: Some(None),
+                bounds: Some(serde_json::json!({
+                    "price_per_unit": "1",
+                    "min_rate_limit": 1,
+                    "max_rate_limit": 1000,
+                })),
+            },
+            FakePayer::default(),
+        ));
+
+        crate::test_support::install_allocator(Box::new(|method, args| match method {
+            "submit" => Ok(serde_json::json!({
+                "status": "accepted",
+                "jobId": "job-123",
+                "id_commitment": args["identityCommitment"],
+                "config_account": args["config"],
+                "allocatorPeerId": "12D3KooWAlloc",
+                "addrs": ["/ip4/127.0.0.1/tcp/30310"],
+                "discovered": true,
+                "pollAfterMs": 1500,
+                "stage": "queued",
+            })
+            .to_string()),
+            other => panic!("unexpected method {other}"),
+        }));
+
+        let out: serde_json::Value = serde_json::from_str(&imp.register_membership(
+            registry.clone(),
+            "ef".repeat(32),
+            opts_arr(&[("delegated", "true"), ("auth_type", "peer-any")]),
+        ))
+        .unwrap();
+        let hash = out["membership_hash"].as_str().unwrap().to_string();
+        assert_eq!(out["state"], "pending");
+        let rec = store.membership(&hash).unwrap();
+        assert_eq!(
+            rec.cache
+                .pending_allocation
+                .as_ref()
+                .map(|p| (p.job_id.as_str(), p.allocator_peer_id.as_str())),
+            Some(("job-123", "12D3KooWAlloc"))
+        );
+
+        // Simulate a logoscore restart: stop workers, clear in-memory attribution, reopen store.
+        crate::worker::stop();
+        crate::lifecycle::forget_granted_by(&hash);
+        drop(store);
+        drop(imp);
+        crate::sealed_store::store::publish(None);
+        crate::worker::reset_for_test();
+
+        let (_imp2, store2) = imp_with_store(dir.clone());
+        store2.unlock("pw").unwrap();
+        let reopened = store2.membership(&hash).unwrap();
+        let commitment = reopened.identity.identity_commitment.clone();
+        let leaf = crate::proof::rate_commitment(&commitment, 100).unwrap();
+        let tree = TestTree::new(&[(6, leaf)]);
+        assert_eq!(
+            reopened
+                .cache
+                .pending_allocation
+                .as_ref()
+                .map(|p| p.job_id.as_str()),
+            Some("job-123")
+        );
+
+        // Poll 1: status reports stage=submitted with txHash; Poll 2: transient no_provider
+        // leaves Pending intact; Poll 3: status reports granted and confirms on zone immediately.
+        let status_calls = Arc::new(AtomicUsize::new(0));
+        let status_cb = Arc::clone(&status_calls);
+        let tree_for_grant = TestTree::new(&[(6, leaf)]);
+        crate::test_support::install_allocator(Box::new(move |method, args| {
+            assert_eq!(method, "status");
+            assert_eq!(args["jobId"], "job-123");
+            assert_eq!(args["allocatorPeerId"], "12D3KooWAlloc");
+            assert_eq!(
+                args["allocatorMultiaddrs"],
+                serde_json::json!(["/ip4/127.0.0.1/tcp/30310"])
+            );
+            let n = status_cb.fetch_add(1, Ordering::SeqCst);
+            match n {
+                0 => Ok(serde_json::json!({
+                    "status": "accepted",
+                    "jobId": "job-123",
+                    "allocatorPeerId": "12D3KooWAlloc",
+                    "discovered": true,
+                    "pollAfterMs": 1500,
+                    "stage": "submitted",
+                    "txHash": "deadbeef",
+                })
+                .to_string()),
+                1 => Ok(serde_json::json!({
+                    "kind": "no_provider",
+                    "error": "protocolRequest: dial failed",
+                })
+                .to_string()),
+                _ => {
+                    serve(
+                        &tree_for_grant,
+                        tree_for_grant.proof_reply(6),
+                        MembershipState::Active,
+                        Some(6),
+                    );
+                    Ok(serde_json::json!({
+                        "status": "granted",
+                        "leaf_index": 6,
+                        "id_commitment": args["identityCommitment"],
+                        "config_account": args["config"],
+                        "tx_hash": "deadbeef",
+                        "allocatorPeerId": "12D3KooWAlloc",
+                        "discovered": true,
+                    })
+                    .to_string())
+                }
+            }
+        }));
+
+        poller::poll_pending_allocations();
+        let after_first = store2.membership(&hash).unwrap();
+        assert_eq!(after_first.cache.state, MembershipState::Pending);
+        assert_eq!(
+            after_first
+                .cache
+                .pending_allocation
+                .as_ref()
+                .and_then(|p| p.tx_hash.as_deref()),
+            Some("deadbeef")
+        );
+        assert!(after_first
+            .cache
+            .tx_result
+            .as_deref()
+            .is_some_and(|t| t.contains("deadbeef")));
+        assert_eq!(
+            crate::lifecycle::granted_by(&hash).as_deref(),
+            Some("12D3KooWAlloc (discovered)"),
+            "attribution is restored from persisted PendingAllocation after restart"
+        );
+
+        poller::poll_pending_allocations();
+        assert_eq!(
+            store2.membership(&hash).unwrap().cache.state,
+            MembershipState::Pending,
+            "transient unreachable allocator during status poll keeps Pending intact"
+        );
+
+        poller::poll_pending_allocations();
+        let settled = store2.membership(&hash).unwrap();
+        assert_eq!(settled.cache.state, MembershipState::Active);
+        assert_eq!(settled.cache.leaf_index, Some(6));
+        assert!(settled.cache.pending_allocation.is_none());
+        assert_eq!(
+            crate::path_cache::hit(&hash, 6).and_then(|p| p.root),
+            Some(tree.root())
+        );
+
+        // Also verify terminal negative status (`not_submitted`) fails a pending job immediately.
+        seed_membership(
+            &store2,
+            "neg-job",
+            &registry,
+            &"61".repeat(32),
+            &"aa".repeat(32),
+            &"03".repeat(32),
+            MembershipState::Pending,
+            0,
+            100,
+        );
+        store2
+            .update_cache("neg-job", |m| {
+                m.pending_allocation = Some(crate::lifecycle::PendingAllocation {
+                    job_id: "job-neg".into(),
+                    allocator_peer_id: "12D3KooWAlloc".into(),
+                    allocator_addrs: vec!["/ip4/127.0.0.1/tcp/30310".into()],
+                    discovered: true,
+                    poll_after_ms: Some(1_000),
+                    stage: Some("queued".into()),
+                    tx_hash: None,
+                });
+            })
+            .unwrap();
+        crate::test_support::install_allocator(Box::new(|method, _| {
+            assert_eq!(method, "status");
+            Ok(serde_json::json!({
+                "kind": "not_submitted",
+                "error": "register_member refused: insufficient_balance",
+                "allocatorPeerId": "12D3KooWAlloc",
+                "discovered": true,
+            })
+            .to_string())
+        }));
+        poller::poll_pending_allocations();
+        let failed = store2.membership("neg-job").unwrap();
+        assert_eq!(failed.cache.state, MembershipState::Failed);
+        assert!(failed.cache.pending_allocation.is_none());
+        assert!(failed
+            .cache
+            .failed_reason
+            .as_deref()
+            .is_some_and(|r| r.contains("insufficient_balance")));
+
+        *crate::lock(&crate::test_support::INSTALLED_ALLOCATOR) = None;
+        crate::worker::stop();
+        crate::worker::reset_for_test();
         crate::sealed_store::store::publish(None);
         let _ = std::fs::remove_dir_all(&dir);
     }
