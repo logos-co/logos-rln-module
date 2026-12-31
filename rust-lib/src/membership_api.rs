@@ -2,10 +2,14 @@ use std::sync::Arc;
 
 use crate::ensure;
 use crate::error::{ApiError, ErrorKind};
-use crate::lifecycle::{self, MembershipRecord, MembershipState};
+use crate::lifecycle::{
+    self, ErrorCertainty, ErrorOrigin, FailureDetails, MembershipRecord, MembershipState,
+    PendingStage,
+};
 use crate::ok_json;
 use crate::provider;
 use crate::register::parse_registry_options;
+use crate::registry_id;
 use crate::scope::{
     backend_of, parse_registry, parse_scope, records_for_registry, resolve_scope_state, ScopeState,
 };
@@ -108,13 +112,25 @@ pub(crate) fn get_membership_state_impl(
                     m.leaf_index = Some(l);
                 }
                 m.rate_limit = Some(pm.rate_limit);
-                m.failed_reason = None;
-                m.retryable = None;
+                m.clear_failure();
+                m.clear_pending_stage();
             } else if merged == MembershipState::Failed {
-                m.failed_reason = Some("confirmation_window_elapsed".to_string());
-                m.retryable = Some(true);
+                let origin = if m.pending_stage == Some(PendingStage::AwaitingZone) {
+                    ErrorOrigin::Zone
+                } else {
+                    ErrorOrigin::Chain
+                };
+                m.set_failure(FailureDetails {
+                    failed_reason: "confirmation_window_elapsed".to_string(),
+                    retryable: Some(true),
+                    error_code: Some("confirmation_window_elapsed".to_string()),
+                    error_origin: Some(origin),
+                    certainty: Some(ErrorCertainty::OutcomeUnknown),
+                    allocator_reason: None,
+                });
             } else if merged == MembershipState::Erased {
                 m.failed_reason = Some("removed_from_registry".to_string());
+                m.clear_pending_stage();
             }
         });
         match persist {
@@ -149,7 +165,13 @@ pub(crate) fn get_membership_state_impl(
         rate_limit,
     );
     if let Some(now) = &now {
-        view = view.with_failure(now.cache.failed_reason.as_deref(), now.cache.retryable);
+        view = view.with_failure_from_cache(&now.cache);
+    }
+    if merged == MembershipState::Pending {
+        view = view.with_pending_stage(
+            record.cache.pending_stage,
+            record.cache.zone_detail.as_deref(),
+        );
     }
     if merged == MembershipState::Prepared && ensure::is_running(&registry.canonical) {
         view = view.with_provisioning(provisioning_view(&registry.canonical));
@@ -208,13 +230,20 @@ pub(crate) fn ensure_membership_impl(
     match live.as_slice() {
         [] => {}
         [record] => {
-            return ok_json(views::MembershipStateView::resolved(
+            let mut view = views::MembershipStateView::resolved(
                 &record.hash,
                 &registry.canonical,
                 record.cache.state,
                 record.cache.leaf_index.unwrap_or(0),
                 record.cache.rate_limit.unwrap_or(0),
-            ));
+            );
+            if record.cache.state == MembershipState::Pending {
+                view = view.with_pending_stage(
+                    record.cache.pending_stage,
+                    record.cache.zone_detail.as_deref(),
+                );
+            }
+            return ok_json(view);
         }
         _ => return Err(ApiError::new(
             ErrorKind::AmbiguousSelection,
@@ -258,6 +287,31 @@ pub(crate) fn get_memberships_impl(
         .map(|r| views::public_membership(&r.hash, r, r.quarantined, false, false))
         .collect();
     Ok(serde_json::json!({ "memberships": memberships }))
+}
+
+pub(crate) fn check_zone_ready_impl(registry_id_raw: &str) -> Result<serde_json::Value, ApiError> {
+    let registry = parse_registry(registry_id_raw)?;
+    let backend = backend_of(&registry)?;
+    match backend.tree.roots(&registry) {
+        Ok(roots) if !roots.is_empty() => Ok(serde_json::json!({
+            "latest_root": registry_id::bytes_to_hex(&roots[0].root),
+            "ready": true,
+            "registry_id": registry.canonical,
+            "root_count": roots.len(),
+        })),
+        Ok(_) => Ok(serde_json::json!({
+            "detail": "the RLN zone returned no valid roots yet",
+            "error_kind": "not_ready",
+            "ready": false,
+            "registry_id": registry.canonical,
+        })),
+        Err(e) => Ok(serde_json::json!({
+            "detail": e.message,
+            "error_kind": e.kind.as_str(),
+            "ready": false,
+            "registry_id": registry.canonical,
+        })),
+    }
 }
 
 #[cfg(test)]
@@ -320,10 +374,8 @@ mod tests {
     fn an_allocator_refusal_that_landed_on_chain_is_adopted_before_masking() {
         use crate::provider::fake::{self, FakePayer, FakeRegistry, FakeTree};
         let _serial = crate::lock(&TEST_GLOBAL_LOCK);
-        let dir = std::env::temp_dir().join(format!(
-            "rln-adopt-before-mask-test-{}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("rln-adopt-before-mask-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let (imp, store) = imp_with_store(dir.clone());
         store.unlock("pw").unwrap();
@@ -423,8 +475,7 @@ mod tests {
     fn window_elapsed_is_masked_with_provisioning_while_ensure_runs() {
         use crate::provider::fake::{self, FakePayer, FakeRegistry, FakeTree};
         let _serial = crate::lock(&TEST_GLOBAL_LOCK);
-        let dir =
-            std::env::temp_dir().join(format!("rln-mask-window-prov-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("rln-mask-window-prov-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let (imp, store) = imp_with_store(dir.clone());
         store.unlock("pw").unwrap();
@@ -837,8 +888,7 @@ mod tests {
         use crate::provider::fake::{self, FakePayer, FakeRegistry, FakeTree};
         let _serial = crate::lock(&TEST_GLOBAL_LOCK);
         crate::worker::reset_for_test();
-        let dir =
-            std::env::temp_dir().join(format!("rln-ms-prepared-test-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("rln-ms-prepared-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let (imp, store) = imp_with_store(dir.clone());
         assert!(imp
@@ -887,5 +937,81 @@ mod tests {
 
         sealed_store::store::publish(None);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn check_zone_ready_reports_ready_not_ready_empty_and_invalid_caip10() {
+        use crate::provider::fake::{self, FakePayer, FakeRegistry, FakeTree};
+        use crate::test_support::roots_reply;
+        let _serial = crate::lock(&TEST_GLOBAL_LOCK);
+        let registry = "fakens:local:zone-ready";
+
+        // 1. Malformed CAIP-10 returns invalid_argument error.
+        let err = check_zone_ready_impl("not-caip10").unwrap_err();
+        assert_eq!(err.kind, ErrorKind::InvalidArgument);
+
+        // 2. Ready zone returns newest root (roots[0]) and root_count.
+        let newest = [0xaa; 32];
+        let older = [0xbb; 32];
+        crate::test_support::install_backend(fake::backend(
+            FakeTree {
+                roots: Some(roots_reply(&[(newest, false), (older, false)])),
+                proof: None,
+            },
+            FakeRegistry::default(),
+            FakePayer::default(),
+        ));
+        let ready = check_zone_ready_impl(registry).unwrap();
+        assert_eq!(ready["ready"], true);
+        assert_eq!(ready["registry_id"], registry);
+        assert_eq!(ready["root_count"], 2);
+        assert_eq!(ready["latest_root"], registry_id::bytes_to_hex(&newest));
+
+        // 3. Empty roots list returns ready: false with error_kind: not_ready.
+        crate::test_support::install_backend(fake::backend(
+            FakeTree {
+                roots: Some(serde_json::json!({ "roots": [] })),
+                proof: None,
+            },
+            FakeRegistry::default(),
+            FakePayer::default(),
+        ));
+        let empty = check_zone_ready_impl(registry).unwrap();
+        assert_eq!(empty["ready"], false);
+        assert_eq!(empty["error_kind"], "not_ready");
+        assert_eq!(empty["registry_id"], registry);
+        assert!(empty["detail"].as_str().is_some());
+
+        // 4. Zone returning not_ready refusal returns ready: false (not an IPC error).
+        crate::test_support::install_backend(fake::backend(
+            FakeTree {
+                roots: Some(serde_json::json!({ "kind": "not_ready", "error": "bootstrapping" })),
+                proof: None,
+            },
+            FakeRegistry::default(),
+            FakePayer::default(),
+        ));
+        let not_ready = check_zone_ready_impl(registry).unwrap();
+        assert_eq!(not_ready["ready"], false);
+        assert_eq!(not_ready["error_kind"], "not_ready");
+        assert!(not_ready["detail"]
+            .as_str()
+            .is_some_and(|d| d.contains("bootstrapping")));
+
+        // 5. Unreachable zone (no_provider) returns ready: false with provider_failure.
+        crate::test_support::install_backend(fake::backend(
+            FakeTree {
+                roots: Some(serde_json::json!({ "kind": "no_provider", "error": "dial failed" })),
+                proof: None,
+            },
+            FakeRegistry::default(),
+            FakePayer::default(),
+        ));
+        let unreach = check_zone_ready_impl(registry).unwrap();
+        assert_eq!(unreach["ready"], false);
+        assert_eq!(unreach["error_kind"], "provider_failure");
+        assert!(unreach["detail"]
+            .as_str()
+            .is_some_and(|d| d.contains("dial failed")));
     }
 }

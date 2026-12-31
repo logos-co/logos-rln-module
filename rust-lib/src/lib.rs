@@ -52,7 +52,8 @@ use config::{
 use delegated::DelegatedOptions;
 use error::{ApiError, ErrorKind};
 use membership_api::{
-    ensure_membership_impl, get_membership_state_impl, get_memberships_impl, select_membership_impl,
+    check_zone_ready_impl, ensure_membership_impl, get_membership_state_impl, get_memberships_impl,
+    select_membership_impl,
 };
 use proof_api::{
     generate_proof_impl, generate_proof_with, get_epoch_quota_impl, get_registry_parameters_impl,
@@ -548,6 +549,10 @@ impl RlnModule for RlnModuleImpl {
                 .collect();
             Ok(serde_json::json!({ "valid_roots": roots }))
         })())
+    }
+
+    fn check_zone_ready(&self, registry_id: String) -> String {
+        reply(check_zone_ready_impl(&registry_id))
     }
 
     fn generate_proof(
